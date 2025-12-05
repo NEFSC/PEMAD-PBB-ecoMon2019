@@ -1,0 +1,2051 @@
+---
+title: "ecomon_2019"
+format: html
+editor: visual
+---
+
+```{r}
+library(ggplot2)
+ASVtab = read.table("otutable_chris.txt", sep="", header=T, check.names=F)
+assignment <- read.delim("curated_taxonomy.tsv")
+meta <- read.delim("metadata2.tsv")
+
+# Keep only the ASVs tagged as keep, remove all other from the analysis
+keep = assignment[assignment$Action == "Keep",]
+ASVtab = ASVtab[,colnames(ASVtab) %in% keep$ASV]
+ASVtab = ASVtab[rownames(ASVtab) %in% meta$Sequencing.ID,]
+meta = meta[meta$Sequencing.ID %in% rownames(ASVtab),]
+
+# Drop any non abundant ASVs
+ASVtab = ASVtab[,colSums(ASVtab) > 0]
+dim(ASVtab)
+
+keep$Curated.taxonomic.level <- factor(keep$Final.Assignment.Level, levels=c("Kingdom","Phylum","Class","Order","Family","Genus","Species")) 
+tax_curation = keep
+```
+
+```{r}
+library(taxonomizr)
+
+path_to_taxonomizrDB = "~/PEMAD-PBB-goPro/PEMAD-PBB-goPro2018/resources/accessionTaxa.sql"
+
+tax_curation$taxaID = getId(tax_curation$Final.assignment , path_to_taxonomizrDB)
+
+
+
+# print out any species that have failed exports
+unique(tax_curation[(is.na(tax_curation$taxaID)),]$Final.assignment)
+
+# recommended to inspect NCBI and correct any issues here
+tax_curation[tax_curation$Final.assignment == "Pomatomus saltatrix",]$Final.assignment = "Pomatomus saltator"
+tax_curation[tax_curation$Final.assignment == "Dasyscopelus sp.",]$Final.assignment = "Dasyscopelus"
+#tax_curation[tax_curation$Final.assignment == "Lagenorhynchus acutus",]$Final.assignment = "Leucopleurus acutus"
+#tax_curation[tax_curation$Final.assignment == "Physeter catodon",]$Final.assignment = "Physeter macrocephalus"
+tax_curation$taxaID = getId(tax_curation$Final.assignment , path_to_taxonomizrDB)
+
+unique(tax_curation[(is.na(tax_curation$taxaID)),]$Final.assignment)
+
+# recommended to inspect NCBI and correct any issues here
+
+taxtable = as.data.frame(getTaxonomy(tax_curation$taxaID, '~/PEMAD-PBB-goPro/PEMAD-PBB-goPro2018/resources/accessionTaxa.sql'))
+taxtable$ASV = tax_curation$ASV
+
+
+
+
+```
+
+```{r}
+
+library(tidyverse)
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(reshape2 )
+library(network)
+library(GGally)
+library(network)
+library(cowplot)
+library(ggsignif)
+library(ggforce)
+library(svglite)
+
+taxonomy_graph <- read.delim("~/PEMAD-PBB-ecoMon/PEMAD-PBB-ecoMon2019/taxonomy_graph.tsv", header=FALSE)
+
+one = unique(taxonomy_graph$V1)
+two = unique(taxonomy_graph$V2)
+vertices = c(one,two)
+
+# Create the graph from the edge list
+surfacegraph <- graph_from_data_frame(d = taxonomy_graph, vertices = vertices, directed = FALSE)
+
+# Find connected components
+components <- components(surfacegraph)
+
+# Identify which components have only 2 vertices
+small_components <- which(components$csize == 2)
+
+# Create a vector of vertices to keep (not in small components)
+vertices_to_keep <- V(surfacegraph)[!(components$membership %in% small_components)]
+
+# Create filtered graph
+filtered_graph <- induced_subgraph(surfacegraph, vertices_to_keep)
+
+
+```
+
+```{r}
+library(igraph)
+library(ggraph)
+library(ggforce)
+library(dplyr)
+
+find_lca <- function(node_list, taxonomy_table) {
+  # Start with the nodes that appear in the taxonomy table
+  nodes_in_table <- node_list[node_list %in% taxonomy_table$species]
+
+  #if(length(nodes_in_table) == 0) {
+  #  return(NA)  # No nodes in taxonomy table
+  #}
+
+  # Get taxonomic information for these nodes
+  taxa_info <- taxonomy_table[taxonomy_table$species %in% nodes_in_table, ]
+
+  # Check each taxonomic level from genus up to phylum
+  for(level in c("genus", "family", "order", "class", "phylum")) {
+    if(all(level %in% colnames(taxonomy_table))) {
+      unique_taxa <- unique(taxa_info[[level]])
+      if(length(unique_taxa) == 1 && !is.na(unique_taxa)) {
+        # Found the LCA at this level
+        return(paste0(level, ": ", unique_taxa))
+      }
+    }
+  }
+
+  # If no common ancestor found at any level
+  print(node_list)
+  return("No common ancestor")
+}
+
+# Identify connected components in your graph
+components <- components(filtered_graph)
+component_membership <- components$membership
+
+# Generate tax table (keeping your taxonomizr approach)
+n = sub("0+$", "", names(components$membership))
+IDs = getId(n, path_to_taxonomizrDB)
+taxtable2 = as.data.frame(getTaxonomy(IDs, '~/PEMAD-PBB-goPro/PEMAD-PBB-goPro2018/resources/accessionTaxa.sql'))
+
+# For each component, find the LCA (keeping this for reference/labeling)
+component_lca <- sapply(1:components$no, function(comp_id) {
+  # Get nodes in this component
+  comp_nodes <- V(filtered_graph)$name[component_membership == comp_id]
+  comp_nodes = sub("0+$", "", as.character(comp_nodes))
+  # Find their LCA
+  find_lca(comp_nodes, taxtable2)
+})
+
+# Create sequential cluster labels
+cluster_labels <- paste0("Cluster ", 1:components$no)
+names(cluster_labels) <- 1:components$no
+
+# First create a fixed layout for consistency
+set.seed(42)  # For reproducibility
+layout <- layout_with_fr(filtered_graph)
+
+# Add component and LCA information to vertices
+V(filtered_graph)$component <- component_membership
+V(filtered_graph)$lca <- component_lca[component_membership]
+V(filtered_graph)$cluster_label <- cluster_labels[component_membership]
+
+# Create a data frame for the visualization
+node_df <- data.frame(
+  x = layout[,1],
+  y = layout[,2],
+  name = V(filtered_graph)$name,
+  component = V(filtered_graph)$component,
+  lca = V(filtered_graph)$lca,
+  cluster_label = V(filtered_graph)$cluster_label,
+  stringsAsFactors = FALSE
+)
+
+# Create a custom color palette with enough distinct colors
+# Using a combination of color palettes to get more distinct colors
+library(RColorBrewer)
+n_components <- components$no
+color_palette <- NULL
+
+if(n_components <= 8) {
+  color_palette <- brewer.pal(8, "Dark2")[1:n_components]
+} else if(n_components <= 12) {
+  color_palette <- brewer.pal(12, "Paired")[1:n_components]
+} else {
+  # For more than 12 components, create a custom color palette
+  color_palette <- c(
+    brewer.pal(8, "Dark2"),
+    brewer.pal(12, "Paired"),
+    brewer.pal(8, "Set2"),
+    brewer.pal(9, "Set1"),
+    brewer.pal(8, "Accent")
+  )[1:min(n_components, 45)]  # Up to 45 distinct colors
+  
+  # If we need even more colors, use the viridis color scale
+  if(n_components > 45) {
+    library(viridis)
+    additional_colors <- viridis(n_components - 45)
+    color_palette <- c(color_palette, additional_colors)
+  }
+}
+
+# Plot with ellipses around clusters with sequential coloring
+p4 <- ggraph(filtered_graph, layout = "manual", x = layout[,1], y = layout[,2]) + 
+  # Add the hulls first so they're in the background
+  geom_mark_ellipse(aes(x = x, y = y, fill = factor(component), group = component), 
+                   alpha = 0.2, expand = unit(2, "mm"),
+                   label.buffer = unit(15, "mm")) +
+  # Then add edges and nodes
+  geom_edge_link(arrow = NULL, 
+                 end_cap = circle(3, 'mm'),
+                 alpha = 0.7) +
+  geom_node_point(aes(color = factor(component)), size = 3) +
+  # Add node labels with repel
+  geom_node_text(aes(label = name),  
+                  show.legend = FALSE, position="jitter", repel=TRUE) +
+  # Add cluster labels to the ellipses
+  geom_label(data = aggregate(cbind(x, y) ~ component + cluster_label, 
+                            data = node_df, FUN = mean),
+            aes(x = x, y = y, label = cluster_label, group = NULL),
+            fontface = "bold", fill = "white", alpha = 0.7) +
+  # Use the custom color palette
+  scale_fill_manual(values = color_palette, 
+                   labels = function(x) paste0("Cluster ", x, " (", component_lca[as.numeric(x)], ")")) +
+  scale_color_manual(values = color_palette,
+                    labels = function(x) paste0("Cluster ", x, " (", component_lca[as.numeric(x)], ")")) +
+  # Add labels
+  labs(fill = "Network Clusters", color = "Network Clusters") +
+  theme_graph() +
+  theme(legend.position = "bottom",
+        legend.text = element_text(size = 8))
+
+print(p4)
+ggsave(file="Figure2A.svg", plot=p4, width=15, height=10)
+```
+
+Perform a final update to the taxonomic classification based on the network analysis
+
+```{r}
+taxonomy_graph
+node_df$final_lca = t(as.data.frame(strsplit(node_df$lca, " " )))[,2]
+node_df$name = gsub("0","",node_df$name)
+node_df$name = gsub("1","",node_df$name)
+node_df$name = gsub("2","",node_df$name)
+  
+tax_curation$Final.collapsed.assignment = ''
+tax_curation$lca = node_df[match(tax_curation$Final.assignment , node_df$name),]$final_lca
+
+rownames(tax_curation) = tax_curation$ASV
+subset = tax_curation[is.na(tax_curation$lca),]$ASV
+tax_curation[subset,]$lca = tax_curation[subset,]$Final.assignment
+
+taxtable$Final.collapsed.assignment = tax_curation[match(taxtable$ASV, tax_curation$ASV),]$lca
+taxtable[which(taxtable$species == "Pomatomus saltator"),]$species = "Pomatomus saltatrix"
+write.table(taxtable, file = "taxTable_DB.tsv", sep="\t", quote=FALSE)
+
+```
+
+```{r}
+OTU = ASVtab
+TAX = taxtable
+samples = meta
+samples[samples$Station == "A1-LnG",]$Station.Cat = "LnG"
+
+
+# get the negatives
+neg = samples[samples$Sampling.Cat == "Negative",]$Sequencing.ID
+
+# How bad are the negatives?
+#meancontam = colMeans(OTU[rownames(OTU) %in% neg,])
+maxcontam = apply(OTU[rownames(OTU) %in% neg,], 2, max, na.rm=TRUE)
+sort(maxcontam[maxcontam > 0])
+sum(maxcontam)
+
+
+# Correct prevalent contamination from common taxa. 
+# Subtract the max contamination from the data, revert any negative taxa resulting back to zero.
+OTU = sweep(OTU, 2, STATS= maxcontam, FUN = "-")
+# set negatives back to 0
+OTU[OTU < 0] = 0
+OTU = round(OTU)
+
+
+maxcontam = colMeans(OTU[rownames(OTU) %in% neg,])
+sum(maxcontam) 
+
+# get rid of negative controls 
+dim(samples)
+samples = samples[samples$Sampling.Cat != "Negative",]
+
+dim(samples)
+
+# Drop any with no counts
+dim(OTU)
+OTU = OTU[rowSums(OTU) != 0,]
+dim(OTU)
+
+
+OTU = OTU[rownames(OTU) %in% samples$Sequencing.ID,]
+samples = samples[samples$Sequencing.ID %in% rownames(OTU),]
+dim(samples)
+
+final = unique(taxtable$Final.collapsed.assignment )
+df = data.frame(row.names=rownames(OTU))
+for (f in unique(final)) {
+  sub = TAX[TAX$Final.collapsed.assignment == f,]
+  subotu = as.data.frame(OTU[,colnames(OTU) %in% sub$ASV])
+  subotu2 = as.data.frame(rowSums(subotu))
+  colnames(subotu2) = f
+  df = cbind(df, subotu2)
+}
+
+
+
+
+speciesTab = df
+colnames(speciesTab) = sub("0", "", colnames(speciesTab))
+
+
+dim(samples)
+```
+
+## 
+
+Finish prepping data for analysis
+
+```{r}
+library(vegan)
+ASVtab = speciesTab
+
+# drop metadata table rows 
+samples = meta[meta$Sequencing.ID %in% rownames(ASVtab),]
+
+# Normalizr to relative proportions in ASVtab2
+row_sums <- rowSums(ASVtab)
+ASVtab2 = sweep(ASVtab, MARGIN=1, STATS = row_sums, FUN = "/")
+```
+
+## Perform an analysis of Species Richness vs Filtration Volume
+
+```{r}
+library(vegan)
+library(ggplot2)
+samples_depth = samples
+
+# plot relative depths
+samples_depth$depth_cat = 1
+samples_depth[samples_depth$Relative.Sampling.Depth <0.05,]$depth_cat = 0
+samples_depth[samples_depth$Relative.Sampling.Depth >0.80,]$depth_cat = 2
+ggplot(samples_depth, aes(x=as.numeric(Estimated.Bottom), y=Sampling.Depth..m., color=depth_cat)) + geom_point()
+
+ggplot(samples_depth, aes(y=Relative.Sampling.Depth, color=depth_cat)) + geom_histogram()
+
+
+library(lsr)
+
+# Use the relative abundance data
+ASVtab3 = ASVtab2
+colnames(ASVtab3) = colnames(ASVtab2)
+rownames(ASVtab3) = rownames(ASVtab2)
+
+subset = samples_depth$Sequencing.ID
+ASVtab3 = ASVtab3[rownames(ASVtab3) %in% subset,]
+rownames(samples_depth) = samples_depth$Sequencing.ID
+samples_depth$richness = NA
+samples_depth$shannon = NA
+samples_depth$evenness = NA
+samples_depth[subset,]$richness = specnumber(ASVtab3)[subset]
+samples_depth[subset,]$shannon = unlist(vegan::diversity(ASVtab3, index="shannon"))[subset]
+samples_depth[subset,]$evenness = samples_depth$shannon / log(samples_depth$richness)
+samples = samples_depth
+
+
+# The sampling design is a repeated measures design. The 1,2,and3 liter replicates are from the same sample. I need to run repeated measures
+dim(samples_depth)
+# 159 samples to start
+samples_depth$id = paste(samples_depth$Latitude, samples_depth$Longitude, samples_depth$Sampling.Depth.m )
+comparable = names(table(samples_depth$id)[table(samples_depth$id) ==3])
+comparablesDF = samples_depth[samples_depth$id %in% comparable,]
+dim(comparablesDF)
+# 105 samples left in comparison after 
+
+
+library(rstatix)
+library(ggpubr)
+
+# Evaluate for species richness
+p1=ggplot(comparablesDF, aes(x=as.numeric(Distance.Coast), y=richness, color=as.factor(Filtration.Volume))) + geom_point() + geom_smooth(method="lm") + theme_classic() + xlab("Distance from Coast (m)") + ylab("Species Richness") + guides(color=guide_legend(title="Filtration Volume (L)"))
+mod = aov(comparablesDF$richness ~ as.numeric(comparablesDF$Distance.Coast) * as.factor(comparablesDF$Filtration.Volume)+Error(comparablesDF$id))
+summary(mod)
+residuals <- residuals(mod$Within)
+qqnorm(residuals, main = "Q-Q Plot of Within-Subject Residuals")
+qqline(residuals, col = "red", lwd = 2)
+
+
+# Evaluate for shannon diversity
+p2=ggplot(comparablesDF, aes(x=as.numeric(Distance.Coast), y=shannon, color=as.factor(Filtration.Volume))) + geom_point() + geom_smooth(method="lm") + theme_classic() + xlab("Distance from Coast (m)") + ylab("Species Richness") + guides(color=guide_legend(title="Filtration Volume (L)"))
+mod = aov(comparablesDF$shannon ~ as.numeric(comparablesDF$Distance.Coast) * as.factor(comparablesDF$Filtration.Volume)+Error(comparablesDF$id))
+summary(mod)
+residuals <- residuals(mod$Within)
+qqnorm(residuals, main = "Q-Q Plot of Within-Subject Residuals")
+qqline(residuals, col = "red", lwd = 2)
+
+
+# Some of the values don't have time. Remove these for the time analysis.
+comparables_id = comparablesDF[is.na(comparablesDF$Sampling.Duration..m. ),]$id
+comparables2 = comparablesDF[!(comparablesDF$id %in% comparables_id),]
+timebxp <- ggboxplot(comparables2, x = "Filtration.Volume", y = "Sampling.Duration..m.", add = "point")
+mod = aov(comparables2$Sampling.Duration..m. ~ comparables2$Filtration.Volume + Error(comparables2$id))
+summary(mod)
+residuals <- residuals(mod$Within)
+qqnorm(residuals, main = "Q-Q Plot of Within-Subject Residuals")
+qqline(residuals, col = "red", lwd = 2)
+# Time has two serious outliers, but overall ok
+
+timepwc <- comparables2 %>%
+  pairwise_t_test(
+    Sampling.Duration..m. ~ Filtration.Volume, paired = TRUE,
+    p.adjust.method = "bonferroni"
+    )
+timepwc
+timebxp
+time_out = timebxp + 
+  stat_pvalue_manual(timepwc, y.position=c(90,100,110)) +
+  xlab("Filtration Volume (L)") + ylab("Filtering Time (m)")
+time_out
+
+ggarrange(p1,p2,time_out, ncol=3, common.legend = TRUE)
+```
+
+These results indicate that the ideal sampling volume is 2L. There is not a significant increase in richness from 2-3L.
+
+Add analysis to show what species are being missed in the 1L
+
+```{r}
+comparable = names(table(samples_depth$id)[table(samples_depth$id) ==3])
+comparablesDF = samples_depth[samples_depth$id %in% comparable,]
+
+ASVtab3
+L1 = comparablesDF[comparablesDF$Filtration.Volume == 1,]
+L2 = comparablesDF[comparablesDF$Filtration.Volume == 2,]
+L3 = comparablesDF[comparablesDF$Filtration.Volume == 3,]
+
+ASVtab_L1 = ASVtab3[rownames(ASVtab3) %in% L1$Sequencing.ID,]
+ASVtab_L2 = ASVtab3[rownames(ASVtab3) %in% L2$Sequencing.ID,]
+ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
+
+L1tax = colnames(ASVtab_L1[,colSums(ASVtab_L1) > 0])
+L2tax = colnames(ASVtab_L2[,colSums(ASVtab_L2) > 0])
+L3tax = colnames(ASVtab_L3[,colSums(ASVtab_L3) > 0])
+
+
+library(ggVennDiagram)
+library(ggplot2)
+
+data_list = list("One" = L1tax, "Two" = L2tax, "Three" = L3tax)
+
+p1 = ggVennDiagram(data_list) + scale_fill_viridis_c() + theme(legend.position="bottom")
+
+venn_y = Venn(data_list)
+venn_plot_data = process_data(venn_y)
+# get members of sets 2 and 3
+overlap(venn_y, 1:3)
+# get members of overlap
+overlap(venn_y)
+
+# get unique to 1
+One = colSums(ASVtab3[,colnames(ASVtab3) %in% discern(venn_y, 1)])
+Two = colSums(ASVtab3[,colnames(ASVtab3) %in% discern(venn_y, 2)])
+Three = colSums(ASVtab3[,colnames(ASVtab3) %in% discern(venn_y, 3)])
+
+df = cbind(One,Two,Three)
+
+mdf = melt(df)
+
+mod = kruskal.test(mdf$value ~ mdf$Var2)
+mod
+pairwise.wilcox.test(
+    as.numeric(mdf$value), mdf$Var2, 
+    p.adjust.method = "bonferroni",paired=TRUE
+    )
+
+p2 = ggplot(data=mdf, aes(x=Var2, y=value)) + geom_boxplot() + theme_classic()  + xlab("Volume Filtered") + ylab("Total Rarified Read Counts")
+
+
+
+
+plot_grid(p1,p2, ncol=2)
+p1
+discern(venn_y, 2:3)
+
+
+# Replicate across the water column?
+
+dim(samples_depth)
+## 159 samples to start
+samples_depth$id2 = paste(samples_depth$Latitude, samples_depth$Longitude, samples_depth$Filtration.Volume )
+comparablesDF = samples_depth[samples_depth$Sampling.Cat != "Chlorophyll maximum",]
+comparablesDF = comparablesDF[comparablesDF$Sampling.Depth.m != "Surface-FT",]
+comparablesDF = comparablesDF[comparablesDF$Sampling.Depth.m != "Surface-Bucket",]
+comparable = names(table(comparablesDF$id2)[table(comparablesDF$id2) == 3])
+comparablesDF_temp = comparablesDF[comparablesDF$id2 %in% comparable,]
+
+sharedTab = ASVtab2[rownames(ASVtab2) %in% comparablesDF_temp$Sequencing.ID,]
+d1 = comparablesDF[comparablesDF$Sampling.Cat == "Surface",]
+d2 = comparablesDF[comparablesDF$Sampling.Cat == "Mid-Water",]
+d3 = comparablesDF[comparablesDF$Sampling.Cat == "Bottom",]
+
+ASVtab_d1 = sharedTab[rownames(sharedTab) %in% d1$Sequencing.ID,]
+ASVtab_d2 = sharedTab[rownames(sharedTab) %in% d2$Sequencing.ID,]
+ASVtab_d3 = sharedTab[rownames(sharedTab) %in% d3$Sequencing.ID,]
+
+d1tax = colnames(ASVtab_d1[,colSums(ASVtab_d1) > 0])
+d2tax = colnames(ASVtab_d2[,colSums(ASVtab_d2) > 0])
+d3tax = colnames(ASVtab_d3[,colSums(ASVtab_d3) > 0])
+
+
+library(ggVennDiagram)
+library(ggplot2)
+
+data_list = list("Surface" = d1tax, "Middle" = d2tax, "Bottom" = d3tax)
+
+p2 = ggVennDiagram(data_list) + scale_fill_viridis_c() + theme(legend.position="bottom")
+p2
+png(file="venn.png", units='in', width=6, height=3, res = 500)
+plot_grid(p1,p2, ncol=2)
+dev.off()
+plot_grid(p1,p2, ncol=2)
+
+venn_y = Venn(data_list)
+venn_plot_data = process_data(venn_y)
+# get members of sets 2 and 3
+overlap(venn_y, 1:3)
+# get members of overlap
+overlap(venn_y)
+
+# get unique to 1
+surface = colSums(ASVtab3[,colnames(ASVtab3) %in% discern(venn_y, 1)])
+middle = colSums(ASVtab3[,colnames(ASVtab3) %in% discern(venn_y, 2)])
+bottom = colSums(ASVtab3[,colnames(ASVtab3) %in% discern(venn_y, 3)])
+```
+
+Species accumulation curves are probably the better way to do this
+
+```{r}
+#ensure screen device
+transparent_blue <- rgb(0, 0, 255, 150, maxColorValue = 255)
+transparent_red <- rgb(255, 0, 0, 150, maxColorValue = 255)
+transparent_grey <- rgb(192, 192, 192, 100, maxColorValue = 255)
+
+
+# Surface
+png(file="specAccum_Surface.png", units='in', width=5, height=5, res = 500)
+comparable = names(table(samples_depth$id)[table(samples_depth$id) ==3])
+comparablesDF = samples_depth[samples_depth$id %in% comparable,]
+
+comparablesDF = comparablesDF[comparablesDF$depth_cat == 0,]
+
+L1 = comparablesDF[comparablesDF$Filtration.Volume == 1,]
+L2 = comparablesDF[comparablesDF$Filtration.Volume == 2,]
+L3 = comparablesDF[comparablesDF$Filtration.Volume == 3,]
+
+ASVtab_L1 = ASVtab3[rownames(ASVtab3) %in% L1$Sequencing.ID,]
+ASVtab_L2 = ASVtab3[rownames(ASVtab3) %in% L2$Sequencing.ID,]
+ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
+
+sp1 <- specaccum(ASVtab_L1)
+sp2 = specaccum(ASVtab_L1, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,18), xlab="# Samples", ylab="Species", main="Surface")
+boxplot(sp2, col=transparent_blue, add=TRUE, pch="+")
+
+sp1 <- specaccum(ASVtab_L2)
+sp2 = specaccum(ASVtab_L2, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, add=TRUE)
+boxplot(sp2, col=transparent_red, add=TRUE, pch="+")
+
+sp1 <- specaccum(ASVtab_L3)
+sp2 = specaccum(ASVtab_L3, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, add=TRUE)
+boxplot(sp2, col=transparent_grey, add=TRUE, pch="+")
+
+legend(x=1,y=50, legend = c("One Liter", "Two Liter", "Three Liter"), col = c(transparent_blue, transparent_red, transparent_grey), lty = 1, cex = 0.8)
+dev.off()
+
+
+# Middle
+png(file="specAccum_Middle.png", units='in', width=5, height=5, res = 500)
+comparable = names(table(samples_depth$id)[table(samples_depth$id) ==3])
+comparablesDF = samples_depth[samples_depth$id %in% comparable,]
+
+comparablesDF = comparablesDF[comparablesDF$depth_cat == 1,]
+
+L1 = comparablesDF[comparablesDF$Filtration.Volume == 1,]
+L2 = comparablesDF[comparablesDF$Filtration.Volume == 2,]
+L3 = comparablesDF[comparablesDF$Filtration.Volume == 3,]
+
+ASVtab_L1 = ASVtab3[rownames(ASVtab3) %in% L1$Sequencing.ID,]
+ASVtab_L2 = ASVtab3[rownames(ASVtab3) %in% L2$Sequencing.ID,]
+ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
+
+sp1 <- specaccum(ASVtab_L1)
+sp2 = specaccum(ASVtab_L1, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,18), xlab="# Samples", ylab="Species", main="Middle")
+boxplot(sp2, col=transparent_blue, add=TRUE, pch="+")
+
+sp1 <- specaccum(ASVtab_L2)
+sp2 = specaccum(ASVtab_L2, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, add=TRUE)
+boxplot(sp2, col=transparent_red, add=TRUE, pch="+")
+
+sp1 <- specaccum(ASVtab_L3)
+sp2 = specaccum(ASVtab_L3, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, add=TRUE)
+boxplot(sp2, col=transparent_grey, add=TRUE, pch="+")
+
+legend(x=1,y=50, legend = c("One Liter", "Two Liter", "Three Liter"), col = c(transparent_blue, transparent_red, transparent_grey), lty = 1, cex = 0.8)
+dev.off()
+
+# Bottom
+png(file="specAccum_Bottom.png", units='in', width=5, height=5, res = 500)
+comparable = names(table(samples_depth$id)[table(samples_depth$id) ==3])
+comparablesDF = samples_depth[samples_depth$id %in% comparable,]
+
+comparablesDF = comparablesDF[comparablesDF$depth_cat == 2,]
+
+L1 = comparablesDF[comparablesDF$Filtration.Volume == 1,]
+L2 = comparablesDF[comparablesDF$Filtration.Volume == 2,]
+L3 = comparablesDF[comparablesDF$Filtration.Volume == 3,]
+
+ASVtab_L1 = ASVtab3[rownames(ASVtab3) %in% L1$Sequencing.ID,]
+ASVtab_L2 = ASVtab3[rownames(ASVtab3) %in% L2$Sequencing.ID,]
+ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
+
+sp1 <- specaccum(ASVtab_L1)
+sp2 = specaccum(ASVtab_L1, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,18), xlab="# Samples", ylab="Species", main="Bottom")
+boxplot(sp2, col=transparent_blue, add=TRUE, pch="+")
+
+sp1 <- specaccum(ASVtab_L2)
+sp2 = specaccum(ASVtab_L2, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, add=TRUE)
+boxplot(sp2, col=transparent_red, add=TRUE, pch="+")
+
+sp1 <- specaccum(ASVtab_L3)
+sp2 = specaccum(ASVtab_L3, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, add=TRUE)
+boxplot(sp2, col=transparent_grey, add=TRUE, pch="+")
+
+legend(x=1,y=50, legend = c("One Liter", "Two Liter", "Three Liter"), col = c(transparent_blue, transparent_red, transparent_grey), lty = 1, cex = 0.8)
+dev.off()
+```
+
+```{r}
+## The sampling design is a repeated measures design. The 1,2,and3 liter replicates are from the same sample. I need to run repeated measures
+dim(samples_depth)
+## 159 samples to start
+samples_depth$id2 = paste(samples_depth$Latitude, samples_depth$Longitude, samples_depth$Filtration.Volume )
+comparablesDF = samples_depth[samples_depth$Sampling.Cat != "Chlorophyll maximum",]
+comparablesDF = comparablesDF[comparablesDF$Sampling.Depth.m != "Surface-FT",]
+comparablesDF = comparablesDF[comparablesDF$Sampling.Depth.m != "Surface-Bucket",]
+comparable = names(table(comparablesDF$id2)[table(comparablesDF$id2) == 3])
+comparablesDF_temp = comparablesDF[comparablesDF$id2 %in% comparable,]
+#comparablesDF_temp = comparablesDF_temp[comparablesDF_temp$]
+
+dim(comparablesDF)
+## 54 samples left in comparison after 
+# this represents the number of samples that are have surface, bottom, and mid water samples retained to exactly 3
+
+
+transparent_blue <- rgb(0, 0, 255, 150, maxColorValue = 255)
+transparent_red <- rgb(255, 0, 0, 150, maxColorValue = 255)
+transparent_grey <- rgb(192, 192, 192, 100, maxColorValue = 255)
+
+
+# One liter
+png(file="specAccum_1L.png", units='in', width=5, height=5, res = 500)
+comparablesDF= comparablesDF_temp[comparablesDF_temp$Filtration.Volume == 1,]
+
+L1 = comparablesDF[comparablesDF$Sampling.Cat == "Surface",]
+L2 = comparablesDF[comparablesDF$Sampling.Cat == "Mid-Water",]
+L3 = comparablesDF[comparablesDF$Sampling.Cat == "Bottom",]
+
+ASVtab_L1 = ASVtab3[rownames(ASVtab3) %in% L1$Sequencing.ID,]
+ASVtab_L2 = ASVtab3[rownames(ASVtab3) %in% L2$Sequencing.ID,]
+ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
+
+sp1 <- specaccum(ASVtab_L1)
+sp2 = specaccum(ASVtab_L1, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,15), xlab="# Samples", ylab="Species", main="One Liter")
+boxplot(sp2, col=transparent_blue, pch="+", add=TRUE)
+
+sp1 <- specaccum(ASVtab_L2)
+sp2 = specaccum(ASVtab_L2, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, ylim=c(0,50), xlim=c(0,15), add=TRUE)
+boxplot(sp2, col=transparent_red, add=TRUE, pch="+")
+
+sp1 <- specaccum(ASVtab_L3)
+sp2 = specaccum(ASVtab_L3, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, ylim=c(0,50), xlim=c(0,15), add=TRUE)
+boxplot(sp2, col=transparent_grey, add=TRUE, pch="+")
+legend(x=1,y=50, legend = c("Surface", "Middle", "Bottom"), col = c(transparent_blue, transparent_red, transparent_grey), lty = 1, cex = 0.8)
+
+# Two liter
+png(file="specAccum_2L.png", units='in', width=5, height=5, res = 500)
+comparablesDF = comparablesDF_temp[comparablesDF_temp$Filtration.Volume == 2,]
+
+L1 = comparablesDF[comparablesDF$Sampling.Cat == "Surface",]
+L2 = comparablesDF[comparablesDF$Sampling.Cat == "Mid-Water",]
+L3 = comparablesDF[comparablesDF$Sampling.Cat == "Bottom",]
+
+ASVtab_L1 = ASVtab3[rownames(ASVtab3) %in% L1$Sequencing.ID,]
+ASVtab_L2 = ASVtab3[rownames(ASVtab3) %in% L2$Sequencing.ID,]
+ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
+
+sp1 <- specaccum(ASVtab_L1)
+sp2 = specaccum(ASVtab_L1, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,15), xlab="# Samples", ylab="Species", main="Two Liters")
+boxplot(sp2, col=transparent_blue, pch="+", add=TRUE)
+
+sp1 <- specaccum(ASVtab_L2)
+sp2 = specaccum(ASVtab_L2, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, ylim=c(0,50), xlim=c(0,15), add=TRUE)
+boxplot(sp2, col=transparent_red, add=TRUE, pch="+")
+
+sp1 <- specaccum(ASVtab_L3)
+sp2 = specaccum(ASVtab_L3, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, ylim=c(0,50), xlim=c(0,15), add=TRUE)
+boxplot(sp2, col=transparent_grey, add=TRUE, pch="+")
+legend(x=1,y=50, legend = c("Surface", "Middle", "Bottom"), col = c(transparent_blue, transparent_red, transparent_grey), lty = 1, cex = 0.8)
+dev.off()
+
+# Three liter
+png(file="specAccum_3L.png", units='in', width=5, height=5, res = 500)
+comparablesDF = comparablesDF_temp[comparablesDF_temp$Filtration.Volume == 3,]
+
+L1 = comparablesDF[comparablesDF$Sampling.Cat == "Surface",]
+L2 = comparablesDF[comparablesDF$Sampling.Cat == "Mid-Water",]
+L3 = comparablesDF[comparablesDF$Sampling.Cat == "Bottom",]
+
+ASVtab_L1 = ASVtab3[rownames(ASVtab3) %in% L1$Sequencing.ID,]
+ASVtab_L2 = ASVtab3[rownames(ASVtab3) %in% L2$Sequencing.ID,]
+ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
+
+sp1 <- specaccum(ASVtab_L1)
+sp2 = specaccum(ASVtab_L1, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,15), xlab="# Samples", ylab="Species", main="Three Liters")
+boxplot(sp2, col=transparent_blue, pch="+", add=TRUE)
+
+sp1 <- specaccum(ASVtab_L2)
+sp2 = specaccum(ASVtab_L2, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, ylim=c(0,50), xlim=c(0,15), add=TRUE)
+boxplot(sp2, col=transparent_red, add=TRUE, pch="+")
+
+sp1 <- specaccum(ASVtab_L3)
+sp2 = specaccum(ASVtab_L3, method = "random", permutations = 100)
+plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, ylim=c(0,50), xlim=c(0,15), add=TRUE)
+boxplot(sp2, col=transparent_grey, add=TRUE, pch="+")
+legend(x=1,y=50, legend = c("Surface", "Middle", "Bottom"), col = c(transparent_blue, transparent_red, transparent_grey), lty = 1, cex = 0.8)
+dev.off()
+```
+
+investigate changes in eDNA concentration with depth
+
+```{r}
+samples_depth
+samples_depth_2L = samples_depth[samples_depth$Filtration.Volume ==2,]
+sharedTab = ASVtab3[rownames(ASVtab3) %in% samples_depth_2L$Sequencing.ID,]
+
+
+clr <- vegan::decostand(sharedTab, "clr", pseudocount=1)
+
+
+sharedTab$Val1 = rownames(sharedTab)
+sharedMelted = melt(sharedTab)
+sharedMelted$Relative.Sampling.Depth = samples_depth_2L[match(sharedMelted$Val1, samples_depth_2L$Sequencing.ID),]$Relative.Sampling.Depth
+sharedMelted$depth_cat = samples_depth_2L[match(sharedMelted$Val1, samples_depth_2L$Sequencing.ID),]$depth_cat
+
+df = data.frame()
+spec = unique(sharedMelted$variable)
+for (s in spec) {
+  shared2 = sharedMelted[sharedMelted$variable   == s,]
+  shared3 = shared2[shared2$value > 0,]
+  if (length(table(shared3$depth_cat)) >= 3) {
+  y = clr[,colnames(clr) == s]
+  names(y) = rownames(clr)
+  shared2$clr = y[match(names(y), shared2$Val1)]
+  mod = lm(data=shared2, clr ~ Relative.Sampling.Depth)
+  x = summary(mod)
+  df = rbind(df, c(s, x$coefficients[2,1], x$coefficients[2,2],x$coefficients[2,3],x$coefficients[2,4]))
+  }
+}
+colnames(df) = c("Species","Estimate","Std. Error","t-value","p-value")
+df$`p-adjusted` = p.adjust(df$`p-value`, method='BH')
+
+```
+
+Therefore, subset to 2L for the rest of the analysis. the next comparison is comparing the surface methods of niskin vs bucket vs flowthrough. This is ALSO repeated measures
+
+```{r}
+# subset to 2L samples
+samples_depth_2L = samples_depth[samples_depth$Filtration.Volume ==2,]
+
+# subset to surface 
+samples_depth_2L = samples_depth_2L[samples_depth_2L$Sampling.Cat == "Surface",]
+
+samples_depth_2L$locale = paste(samples_depth_2L$Latitude, samples_depth_2L$Longitude)
+
+comparable = names(table(samples_depth_2L$locale)[table(samples_depth_2L$locale) ==3])
+
+comparablesDF = samples_depth_2L[samples_depth_2L$locale %in% comparable,]
+
+# Compare Richness
+
+richnessbxp <- ggboxplot(comparablesDF, x = "Sampling.Depth.m", y = "richness", add = "point")
+richnessbxp
+
+ggqqplot(comparablesDF, "richness", facet.by = "Sampling.Depth.m")
+res.aov <- anova_test(data = comparablesDF, dv = richness, wid = locale, within = Sampling.Depth.m)
+get_anova_table(res.aov)
+
+richnesspwc <- comparablesDF %>%
+  pairwise_t_test(
+    richness ~ Sampling.Depth.m, paired = TRUE,
+    p.adjust.method = "bonferroni"
+    )
+richnesspwc
+
+richnesspwc <- richnesspwc %>% add_xy_position(x = "Sampling.Depth.m")
+richnessout = richnessbxp + 
+  stat_pvalue_manual(richnesspwc) +
+  labs(
+    subtitle = get_test_label(res.aov, detailed = TRUE),
+    caption = get_pwc_label(richnesspwc)
+  ) + xlab("Sampling method") + ylab("Species Richness")
+richnessout
+
+# Do for shannon
+# Compare Richness
+
+shannonbxp <- ggboxplot(comparablesDF, x = "Sampling.Depth.m", y = "shannon", add = "point")
+shannonbxp
+
+ggqqplot(comparablesDF, "shannon", facet.by = "Sampling.Depth.m")
+res.aov <- anova_test(data = comparablesDF, dv = shannon, wid = locale, within = Sampling.Depth.m)
+get_anova_table(res.aov)
+
+richnesspwc <- comparablesDF %>%
+  pairwise_t_test(
+    shannon ~ Sampling.Depth.m, paired = TRUE,
+    p.adjust.method = "bonferroni"
+    )
+richnesspwc
+
+shannonpwc <- shannonpwc %>% add_xy_position(x = "Sampling.Depth.m")
+shannonout = shannonbxp + 
+  stat_pvalue_manual(shannonpwc) +
+  labs(
+    subtitle = get_test_label(res.aov, detailed = TRUE),
+    caption = get_pwc_label(shannonpwc)
+  ) + xlab("Sampling method") + ylab("Shannon")
+shannonout
+```
+
+## Make some comparisons relative to the distance from shore - maybe also overall bottom depth?
+
+For all subsequent analysis, use 2 L and surface-niskin
+
+```{r}
+samples_depth_2L = samples[samples$Filtration.Volume ==2,]
+samples_depth_2L = samples_depth_2L[samples_depth_2L$Sampling.Depth.m !="Surface-Bucket",]
+samples_depth_2L = samples_depth_2L[samples_depth_2L$Sampling.Depth.m !="Surface-FT" ,]
+samples_depth_2L[samples_depth_2L$Station.Cat == "#N/A",]$Station.Cat = "LnG"
+library(maps)
+library(cowplot)
+library(dplyr)
+library(tidyr)
+
+mod = aov(samples_depth_2L$richness ~ samples_depth_2L$Distance.Coast*samples_depth_2L$Relative.Sampling.Depth)
+summary(mod)
+plot(mod)
+
+mod = lm(samples_depth_2L$richness ~ as.numeric(samples_depth_2L$Relative.Sampling.Depth) + as.numeric(samples_depth_2L$Distance.Coast))
+summary(mod)
+plot(mod)
+
+mod = lm(samples_depth_2L$shannon ~ as.numeric(samples_depth_2L$Relative.Sampling.Depth) + as.numeric(samples_depth_2L$Distance.Coast))
+summary(mod)
+plot(mod)
+#mod = lm(samples_depth_2L$richness ~ as.numeric(samples_depth_2L$Distance.Coast))
+x = summary(mod)
+pdepth = round(x$coefficients[11], 4)
+tdepth = round(x$coefficients[8], 3)
+pcoast = round(x$coefficients[12], 3)
+tcoast = round(x$coefficients[9], 4)
+plot(mod)
+plot_list = c()
+plot_list[[1]] = ggplot(samples_depth_2L, aes(x = as.numeric(Distance.Coast)/1000, y = Relative.Sampling.Depth, color=richness, size=shannon)) +
+  geom_point() +
+  labs(x = "Distance to Coastline (km)", 
+       y = "Relative Sampling Depth (RSD)") + theme_bw()+
+  scale_y_continuous(trans = "reverse") + scale_color_viridis_c()
+
+#plot_list[[2]] = ggplot(samples_depth_2L, aes(x = as.numeric(Distance.Coast)/1000, y = Relative.Sampling.Depth, size=richness)) +
+#  geom_point() +
+#  labs(x = "Distance to Coastline (km)", 
+#       y = "Relative Sampling Depth (RSD)") + theme_bw()+
+#  scale_y_continuous(trans = "reverse") 
+
+map_data <- map_data("world", xlim = c(-85, -55), ylim = c(25, 55))
+
+samples_depth_2L$locale = paste(samples_depth_2L$Latitude, samples_depth_2L$Longitude, samples_depth_2L$EPU)
+samples_depth_2L_means <- samples_depth_2L %>% 
+  group_by(locale) %>% 
+  summarise(value=mean(richness)) %>%
+     separate(locale, into = c("Latitude", "Longitude", "EPU"), sep=" ")
+
+
+
+plot_list[[2]] = ggplot() +
+  # Add world map as background using the filtered map data
+  geom_polygon(data = map_data, 
+               aes(x = long, y = lat, group = group), 
+               fill = "lightgrey", 
+               color = "white") + 
+  # Add your data points
+  geom_point(data = samples_depth_2L_means, 
+             aes(x = as.numeric(Longitude), 
+                 y = as.numeric(Latitude), 
+                 color = value, 
+                 shape = EPU), 
+             size = 3) + 
+  stat_summary(
+    geom = "point",
+    fun.y = "mean",
+  )+
+  # Set color gradient for richness
+  scale_color_viridis_c() +
+  # Set coordinate system to match your region
+  coord_fixed(xlim = c(-77, -65), ylim = c(34, 44), ratio = 1.3) +
+  # Theme settings
+  theme_minimal() +
+  theme(legend.position = "right",
+        plot.title = element_text(hjust = 0.5)) +
+  labs(x = "Longitude", 
+       y = "Latitude",
+       color = "Mean Richness",
+       shape = "EPU")
+png(file="geospatial.png", units='in', width=9, height=3.5, res = 500)
+plot_grid(plot_list[[1]],plot_list[[2]], ncol=2)
+dev.off()
+plot_grid(plot_list[[1]],plot_list[[2]], ncol=2)
+#plot_grid(x,plot_list[[3]], rel_widths = c(0.5,0.5))
+
+
+```
+
+Counter to the observations of the earlier student who worked on this, I do not see a statistically significant relationship between the species richness and depth. The significant factor here appears to be the distance from the coastline
+
+### generate a heatmap
+
+```{r}
+library(vegan)
+# subset to 2L samples
+#samples_depth_2L = samples_depth[samples_depth$Filtration.Volume ==2,]
+samples_depth_2L = samples_depth[samples_depth$Sampling.Depth.m !="Surface-Bucket",]
+samples_depth_2L = samples_depth_2L[samples_depth_2L$Sampling.Depth.m !="Surface-FT" ,]
+samples_depth_2L = samples_depth_2L[samples_depth_2L$depth_cat == 2,]
+
+# subset to surface 
+#samples_depth_2L = samples_depth_2L[samples_depth_2L$Sampling.Cat == "Surface",]
+
+samples_depth_2L$locale = paste(samples_depth_2L$Latitude, samples_depth_2L$Longitude)
+
+comparable = names(table(samples_depth_2L$locale)[table(samples_depth_2L$locale) ==3])
+
+comparablesDF = samples_depth_2L#[samples_depth_2L$locale %in% comparable,]
+subset = rownames(comparablesDF)
+clr <- vegan::decostand(speciesTab, "clr", pseudocount=1)
+clr_subset = clr[subset,]
+
+
+
+spec = names(sort(colSums(clr_subset), decreasing=TRUE))#[1:50])
+
+
+clr_subset = clr_subset[,spec]
+
+
+clr_subset$locale = comparablesDF[match(rownames(clr_subset), comparablesDF$Sequencing.ID),]$locale
+
+clr_subset = clr_subset %>%
+  group_by(locale) %>%
+  summarise(across(everything(), mean))
+
+clr_subset = as.data.frame(clr_subset)
+rownames(clr_subset) = comparablesDF[match(clr_subset$locale, comparablesDF$locale),]$Sequencing.ID
+clr_subset$locale = NULL
+library(ggdendro)
+# remove clusters not of interest
+library(dendextend)
+col_dist <- dist(t(clr_subset), method = "euclidean")
+col_cluster <- hclust(col_dist, method="ward.D")
+clusters <- cutree(col_cluster, k = 10)
+# col_cluster = prune(as.dendrogram(col_cluster), names(clusters[clusters %in% c(7,8,9,10)]))
+
+col_order <- order.dendrogram(as.dendrogram(col_cluster))
+col_order_names = colnames(clr_subset[,col_order])
+dendro_data <- dendro_data(col_cluster)
+
+#dendro_data$labels$cluster <- as.factor(clusters[match(dendro_data$labels$label, names(clusters))])
+
+
+dendro_data$labels$cluster <- as.factor(clusters[match(dendro_data$labels$label, names(clusters))])
+
+rownames(comparablesDF[order(comparablesDF$Latitude), ])
+row_order_names = rownames(comparablesDF[order(comparablesDF$Estimated.Bottom), ])
+
+clr_subset$sample = rownames(clr_subset)
+melted = melt(clr_subset)
+
+melted$EPU = comparablesDF[match(melted$sample, comparablesDF$Sequencing.ID ),]$Sampling.Depth..m.
+melted = melted[order(melted$EPU),]
+
+#melted$variable = factor(melted$variable, levels = col_order_names)
+
+melted$sample = factor(melted$sample, levels = row_order_names)
+
+colnames(melted) = c("sample","Taxon","CLR","Station.Cat")
+
+
+
+melted = melted[melted$Taxon %in% col_order_names,]
+
+ggplot(data=# subset to 2L samples
+#samples_depth_2L = samples_depth[samples_depth$Filtration.Volume ==2,]
+samples_depth_2L = samples_depth[samples_depth$Sampling.Depth.m !="Surface-Bucket",]
+samples_depth_2L = samples_depth_2L[samples_depth_2L$Sampling.Depth.m !="Surface-FT" ,]
+samples_depth_2L = samples_depth_2L[samples_depth_2L$depth_cat == 2,]
+
+# subset to surface 
+#samples_depth_2L = samples_depth_2L[samples_depth_2L$Sampling.Cat == "Surface",]
+
+samples_depth_2L$locale = paste(samples_depth_2L$Latitude, samples_depth_2L$Longitude)
+
+comparable = names(table(samples_depth_2L$locale)[table(samples_depth_2L$locale) ==3])
+
+comparablesDF = samples_depth_2L#[samples_depth_2L$locale %in% comparable,]
+subset = rownames(comparablesDF)
+clr <- vegan::decostand(speciesTab, "clr", pseudocount=1)
+clr_subset = clr[subset,]
+
+
+
+spec = names(sort(colSums(clr_subset), decreasing=TRUE))#[1:50])
+
+
+clr_subset = clr_subset[,spec]
+
+
+clr_subset$locale = comparablesDF[match(rownames(clr_subset), comparablesDF$Sequencing.ID),]$locale
+
+clr_subset = clr_subset %>%
+  group_by(locale) %>%
+  summarise(across(everything(), mean))
+
+clr_subset = as.data.frame(clr_subset)
+rownames(clr_subset) = comparablesDF[match(clr_subset$locale, comparablesDF$locale),]$Sequencing.ID
+clr_subset$locale = NULL
+library(ggdendro)
+# remove clusters not of interest
+library(dendextend)
+col_dist <- dist(t(clr_subset), method = "euclidean")
+col_cluster <- hclust(col_dist, method="ward.D")
+clusters <- cutree(col_cluster, k = 10)
+# col_cluster = prune(as.dendrogram(col_cluster), names(clusters[clusters %in% c(7,8,9,10)]))
+
+col_order <- order.dendrogram(as.dendrogram(col_cluster))
+col_order_names = colnames(clr_subset[,col_order])
+dendro_data <- dendro_data(col_cluster)
+
+#dendro_data$labels$cluster <- as.factor(clusters[match(dendro_data$labels$label, names(clusters))])
+
+
+dendro_data$labels$cluster <- as.factor(clusters[match(dendro_data$labels$label, names(clusters))])
+
+rownames(comparablesDF[order(comparablesDF$Latitude), ])
+row_order_names = rownames(comparablesDF[order(comparablesDF$Estimated.Bottom), ])
+
+clr_subset$sample = rownames(clr_subset)
+melted = melt(clr_subset)
+
+melted$EPU = comparablesDF[match(melted$sample, comparablesDF$Sequencing.ID ),]$Sampling.Depth..m.
+melted = melted[order(melted$EPU),]
+
+#melted$variable = factor(melted$variable, levels = col_order_names)
+
+melted$sample = factor(melted$sample, levels = row_order_names)
+
+colnames(melted) = c("sample","Taxon","CLR","Station.Cat")
+
+
+
+melted = melted[melted$Taxon %in% col_order_names,]
+
+ggplot(data=melted, aes(x=Taxon, y=as.factor(Station.Cat), fill=CLR)) + 
+  geom_tile()+ 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))+
+  theme(axis.title.x=element_blank(),
+        axis.ticks.x=element_blank(),
+        axis.ticks.y=element_blank(),
+        plot.margin = margin(0,7.5,0,2.5, "mm"))+ scale_fill_viridis_c(limits=c(-2, 12)) + ylab("SS")+
+        theme(legend.position = "none"), aes(x=Taxon, y=as.factor(Station.Cat), fill=CLR)) + 
+  geom_tile()+ 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))+
+  theme(axis.title.x=element_blank(),
+        axis.ticks.x=element_blank(),
+        axis.ticks.y=element_blank(),
+        plot.margin = margin(0,7.5,0,2.5, "mm"))+ scale_fill_viridis_c(limits=c(-2, 12)) + ylab("SS")+
+        theme(legend.position = "none")
+
+
+plot_list = c()
+plot_list[[1]] = ggplot(segment(dendro_data)) +
+  geom_segment(aes(x = x, y = y, xend = xend, yend = yend, color = factor(dendro_data$labels[match(xend, dendro_data$labels$x),]$cluster))) +
+  theme_dendro() + theme(plot.margin = margin(0,0,0,0, "mm"),legend.position = "none")
+plot_list[[2]] = ggplot(data=melted[melted$Station.Cat == "SS",], aes(x=Taxon, y=sample, fill=CLR)) + 
+  geom_tile()+ 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))+
+  theme(axis.title.x=element_blank(),
+        axis.text.x=element_blank(),
+        axis.ticks.x=element_blank(),
+        axis.text.y=element_blank(),
+        axis.ticks.y=element_blank(),
+        plot.margin = margin(0,7.5,0,2.5, "mm"))+ scale_fill_viridis_c(limits=c(-1, 12)) + ylab("SS")+
+        theme(legend.position = "none")
+
+
+plot_list[[3]] = ggplot(melted[melted$Station.Cat == "GOM",], aes(x=Taxon, y=sample, fill=CLR)) + 
+  geom_tile()+ 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))+
+  theme(axis.title.x=element_blank(),
+        axis.text.x=element_blank(),
+        axis.ticks.x=element_blank(),
+        axis.text.y=element_blank(),
+        axis.ticks.y=element_blank(),
+        plot.margin = margin(0,7.5,0,2.5, "mm"))+ 
+  scale_fill_viridis_c(limits=c(-1, 12))  + ylab("GOM")+
+        theme(legend.position = "none") 
+plot_list[[4]] = ggplot(melted[melted$Station.Cat == "GB",], aes(x=Taxon, y=sample, fill=CLR)) + 
+  geom_tile()+ 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))+
+  theme(axis.title.x=element_blank(),
+        axis.text.x=element_blank(),
+        axis.ticks.x=element_blank(),
+        axis.text.y=element_blank(),
+        axis.ticks.y=element_blank(),
+        plot.margin = margin(0,7.5,0,2.5, "mm"))+ 
+  scale_fill_viridis_c(limits=c(-1, 12)) +ylab("GB")+
+        theme(legend.position = "none") 
+
+plot_list[[5]] = ggplot(melted[melted$Station.Cat == "MAB",], aes(x=Taxon, y=sample, fill=CLR)) + 
+  geom_tile()+ 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))+ 
+  theme(axis.text.y=element_blank(),
+        axis.ticks.y=element_blank(),
+        plot.margin = margin(0,7.5,0,2.5, "mm"))+
+  scale_fill_viridis_c(limits=c(-1, 12)) +ylab("MAB") + xlab("Taxonomy")+
+        theme(legend.position = "bottom") 
+
+# extract legend from plot1
+plot_list[6] <- get_legend(
+  plot_list[[2]] +
+    guides(color = guide_legend(nrow = 1)) +
+    theme(legend.position = "bottom")
+)
+
+cowplot::plot_grid(plotlist = plot_list, ncol=1, nrow=5, rel_heights = c(0.1,0.05,0.1,0.1,0.5))
+
+
+melted$distance = samples_depth_2L[match(melted$sample, samples_depth_2L$Sequencing.ID),]$Distance.Coast
+```
+
+3D stacked barplot
+
+```{r}
+library(vegan)
+# subset to 2L samples
+#samples_depth_2L = samples_depth[samples_depth$Filtration.Volume ==2,]
+samples_depth_2L = samples_depth[samples_depth$Sampling.Depth.m !="Surface-Bucket",]
+samples_depth_2L = samples_depth_2L[samples_depth_2L$Sampling.Depth.m !="Surface-FT" ,]
+#samples_depth_2L = samples_depth_2L[samples_depth_2L$depth_cat == 2,]
+
+# subset to surface 
+#samples_depth_2L = samples_depth_2L[samples_depth_2L$Sampling.Cat == "Surface",]
+
+samples_depth_2L$locale = paste(samples_depth_2L$Latitude, samples_depth_2L$Longitude, samples_depth_2L$depth_cat)
+
+#comparable = names(table(samples_depth_2L$locale)[table(samples_depth_2L$locale) ==3])
+
+comparablesDF = samples_depth_2L#[samples_depth_2L$locale %in% comparable,]
+subset = rownames(comparablesDF)
+clr <- vegan::decostand(speciesTab, "clr", pseudocount=1)
+clr_subset = clr[subset,]
+
+
+
+spec = names(sort(colSums(clr_subset), decreasing=TRUE))#[1:50])
+
+
+clr_subset = clr_subset[,spec]
+
+
+clr_subset$locale = comparablesDF[match(rownames(clr_subset), comparablesDF$Sequencing.ID),]$locale
+
+clr_subset = clr_subset %>%
+  group_by(locale) %>%
+  summarise(across(everything(), mean))
+
+
+
+clr_subset = as.data.frame(clr_subset)
+rownames(clr_subset) = comparablesDF[match(clr_subset$locale, comparablesDF$locale),]$Sequencing.ID
+clr_subset$locale = NULL
+
+clr_subset$sample = NULL
+clr_subset = clr_subset[,colMeans(clr_subset) > -0.1]
+
+clr_subset$sample = rownames(clr_subset)
+
+melted = melt(clr_subset)
+melted$depth =  comparablesDF[match(melted$sample, comparablesDF$Sequencing.ID ),]$depth_cat
+#melted = melted[melted$value > -0.25,]
+library(ggridges)
+ggplot(melted, aes(x=value, y = variable, fill = depth)) + geom_density_ridges(scale=3, panel_scaling = FALSE) + facet_wrap(~depth)
+
+
+#surface = clr_subset[rownames(clr_subset) %in% #samples_depth_2L[samples_depth_2L$depth_cat == 0,]$Sequencing.ID,][,2:40]
+#mid = clr_subset[rownames(clr_subset) %in% samples_depth_2L[samples_depth_2L$depth_cat #== 1,]$Sequencing.ID,][,2:40]
+#bottom = clr_subset[rownames(clr_subset) %in% #samples_depth_2L[samples_depth_2L$depth_cat == 2,]$Sequencing.ID,][,2:40]
+
+#plot_ly(z = as.matrix(surface), type="heatmap", showscale = FALSE) %>%
+#  add_trace(z=mid, type="surface", showscale = FALSE, opacity = 0.8)
+
+
+#plot_ly(z = as.matrix(bottom), type="heatmap", showscale = FALSE)
+#plot_ly(z = as.matrix(mid), type="heatmap", showscale = FALSE)
+#plot_ly(z = as.matrix(surface), type="heatmap", showscale = FALSE)
+```
+
+beta diversity
+
+```{r}
+library(ggfortify)
+library(vegan)
+
+meta2 = samples_depth_2L[samples_depth_2L$Sampling.Cat != "#N/A",]
+meta2$pooledCat = "MAB"
+meta2[meta2$Station.Cat != "MAB",]$pooledCat = "North"
+rownames(meta2) = meta2$Sequencing.ID
+# Jaccard with PCA
+#jaccard = vegdist(ASVtab_2L, method="jaccard")
+#pca = prcomp(jaccard)
+#pcx = data.frame(pca$x)
+#autoplot(pca, data=samples_depth_2L, colour="Sampling.Cat") + ggtitle("Jaccard PCA")
+#adonis2(jaccard~Site, data=meta, permutations=999)
+
+# Bray with PCA
+#bray = vegdist(ASVtab_2L, method="bray")
+#pca = prcomp(bray)
+#pcx = data.frame(pca$x)
+#autoplot(pca, data=samples_depth_2L, colour="Sampling.Cat") + ggtitle("Bray PCA")
+#adonis2(bray~Site, data=meta, permutations=999)
+
+# CLR with PCA
+ASVtab_2L = ASVtab2[rownames(ASVtab2) %in% samples_depth_2L$Sequencing.ID,]
+# make sure remaining columns greater than 0
+ASVtab_2L = ASVtab_2L[,colSums(ASVtab_2L) > 0]
+
+subset = rownames(ASVtab_2L)
+
+clr <- decostand(ASVtab_2L, "clr", pseudocount=1)
+rda_model <- rda(clr[subset,] ~ EPU +
+                   as.numeric(depth_cat), 
+                 data = meta2[subset,])
+# make plots
+# Extract site scores (samples)
+site_scores <- vegan::scores(rda_model, display = "sites", scaling = 2)
+site_df <- as.data.frame(site_scores)
+site_df$site <- meta2[subset,]$EPU
+site_df$depth <- as.factor(meta2[subset,]$depth_cat)
+site_df$distance <- meta2[subset,]$Distance.Coast
+
+# Extract biplot scores (model variables)
+biplot_scores <- vegan::scores(rda_model, display = "bp", scaling = 2)
+biplot_df <- as.data.frame(biplot_scores)*2
+biplot_df$varname <- rownames(biplot_df)
+
+# Plot
+ggplot() +
+  # Sample points
+  #  geom_point(data = site_df, aes(x = RDA1, y = RDA2, color = Status, shape = Sampling.Event), size = 3) +
+  geom_point(data=site_df, 
+             aes(x=RDA1, y=RDA2, color=depth, shape=site), 
+             size = 3) +
+  # plot ellipse
+  stat_ellipse(data = site_df, 
+               aes(x=RDA1, y=RDA2, color=depth), 
+               level = 0.95, linetype = "dashed") +
+  # Model variable vectors
+  geom_segment(data = biplot_df,
+               aes(x = 0, y = 0, xend = RDA1, yend = RDA2),
+               arrow = arrow(length = unit(0.2, "cm")), color = "red") +
+  # Labels for variable vectors
+  geom_text(data = biplot_df,
+            aes(x = RDA1, y = RDA2, label = varname),
+            color = "red", hjust = 1.2, vjust = 1.2, size=2) +
+  theme_bw() 
+
+
+summary(rda_model)
+plot(rda_model, scaling = 2)
+
+# Optional: Permutation test
+anova(rda_model, by = "term", permutations = 999)
+
+
+
+```
+
+```{r}
+library(maps)
+library(dplyr)
+library(ggplot2)
+
+plotspecies = function(specname) {
+species = ASVtab2[,colnames(ASVtab2) == specname]
+samples$species = species
+
+
+# Make a plot looking at the distribution of taxa, specifically the ones that have differential abundance.
+latlon_meta <- read.delim("~/PEMAD-PBB-ecoMon/PEMAD-PBB-ecoMon2019/latlon_meta.tsv")
+samples_depth_2L$latitude = latlon_meta[match(samples_depth_2L$Sequencing.ID, latlon_meta$Sequencing.ID),]$Latitude
+samples_depth_2L$longitude = latlon_meta[match(samples_depth_2L$Sequencing.ID, latlon_meta$Sequencing.ID),]$Longitude
+
+samples_depth_2L$combinedVar = paste(samples_depth_2L$latitude,samples_depth_2L$longitude,samples_depth_2L$Sampling.Cat)
+
+data_means <- samples_depth_2L %>%
+  group_by(combinedVar) %>%
+  summarise(mean_y = mean(species))
+
+samples_depth_2L$meanvals = data_means[match(samples_depth_2L$combinedVar, data_means$combinedVar),]$mean_y
+
+samples_depth_2L$presence = "absent"
+samples_depth_2L[samples_depth_2L$meanvals > 0,]$presence = "present"
+
+world_map <- map_data("world", regions = c("US"))
+
+ggplot() +
+  # Add world map as background
+  geom_polygon(data = world_map, 
+               aes(x = long, y = lat, group = group), 
+               fill = "lightgrey", 
+               color = "white") + 
+  geom_point(data = samples_depth_2L, aes(x = as.numeric(longitude), y = as.numeric(latitude), color=presence, shape=Station.Cat), size=2.5) + 
+  
+  # Adjust theme for better readability
+  theme(legend.position = "right",
+        plot.title = element_text(hjust = 0.5),
+        axis.text.x=element_blank(),
+        axis.text.y=element_blank())+
+  scale_fill_gradient(low="gray100", high="blue4") + 
+  # Improve the layout
+  theme_minimal() +
+  labs(x = "Longitude", 
+       y = "Latitude",
+       fill = "True Positive Rate") + ylim(30,50) + xlim(-80,-60) + facet_wrap(~Sampling.Depth.Type) + ggtitle(specname)
+}
+plotspecies("Clupea harengus")
+plotspecies("Merluccius bilinearis")
+
+plot_list=c()
+count=1
+for (i in colnames(ASVtab2)) {
+  #plot_list[[count]] = (plotspecies(i))
+  #count = count+1
+  print(plotspecies(i))
+  }
+
+```
+
+```{r}
+
+library(mgcv)
+# Try for one species first. export the rarified data
+spec_out = as.data.frame(ASVtab3)
+spec_out$sample.id = rownames(spec_out)
+
+write.table(spec_out, "species_counts_rarified.tsv", quote=F, sep="\t", row.names = F)
+
+clr <- decostand(ASVtab_2L, "clr", pseudocount=0.000001)
+
+#gamdf=cbind(spec, samples_depth_2L)
+#gamdf$Distance.Coast = as.numeric(gamdf$Distance.Coast)
+#gamdf$Latitude = as.numeric(gamdf$Latitude)
+#gamdf$Longitude = as.numeric(gamdf$Longitude)
+gamdf = samples_depth_2L
+gamdf$Relative.Sampling.Depth = as.numeric(gamdf$Relative.Sampling.Depth)
+gamdf$Distance.Coast = as.numeric(gamdf$Distance.Coast)
+# use the rarified data
+gam_mat = ASVtab3
+gam_mat = gam_mat[rownames(gam_mat) %in% rownames(ASVtab2),]
+gam_mat = gam_mat[,colnames(gam_mat) %in% colnames(ASVtab2)]
+gam_mat = gam_mat[rownames(gam_mat) %in% samples_depth_2L$Sequencing.ID,]
+
+# Check for autocorrelation of distance to coast and relative sampling depth
+cor.test(x=gamdf$Distance.Coast, y=gamdf$Relative.Sampling.Depth,, method = 'spearman')
+
+depth_list=c()
+coast_list=c()
+plot_list=c()
+model_list = c()
+results = data.frame()
+count = 0
+interaction_list = c()
+for (s in colnames(gam_mat)) {
+  spec = as.data.frame(gam_mat[,colnames(gam_mat) == s])
+  totalreads = sum(gam_mat[,colnames(gam_mat) == s])
+  presencetab = gam_mat
+  presencetab[presencetab > 0] = 1
+  occupancy = sum(presencetab[,colnames(presencetab) == s])/length(rownames(presencetab))
+  if (occupancy > 0.10) {
+  colnames(spec) = c("species")
+
+  gamdf=cbind(spec, samples_depth_2L)
+  gamdf$Distance.Coast = as.numeric(gamdf$Distance.Coast)
+  gamdf$Latitude = as.numeric(gamdf$Latitude)
+  gamdf$Longitude = as.numeric(gamdf$Longitude)
+  count = count + 1
+  # interaction model
+  mod = gam(species ~ s(Relative.Sampling.Depth, bs="cr", k=6) + s(Distance.Coast, bs = "cr", k=6) +ti(Distance.Coast, Relative.Sampling.Depth, bs="cr"), family =Tweedie(1.5), data=gamdf, select=TRUE,method="REML")
+  modName="Interaction Model"
+  res = summary(mod)
+  aic = AIC(mod)
+  newrow = c(count, s, totalreads, occupancy, res$dev.expl, res$r.sq, aic, round(res$s.pv[1], 5), round(res$s.pv[2], 5), round(res$s.pv[3], 5), "Interaction Model")
+  results = rbind(results, newrow)
+  model_list[[count]] = mod
+  plot_list[[count]] = gratia::draw(mod, title=paste(s, modName))
+  count = count + 1
+  
+  # both main terms
+  mod = gam(species ~ s(Relative.Sampling.Depth, bs="cr", k=6) + s(Distance.Coast, bs = "cr", k=6), family =Tweedie(1.5), data=gamdf, select=TRUE,method="REML")
+  modName="Both Terms"
+  res = summary(mod)
+  aic = AIC(mod)
+  newrow = c(count, s, totalreads, occupancy, res$dev.expl, res$r.sq, aic, round(res$s.pv[1], 5), round(res$s.pv[2], 5), NA, modName)
+  results = rbind(results, newrow)
+  model_list[[count]] = mod
+  plot_list[[count]] = gratia::draw(mod, title=paste(s, modName))
+  count = count + 1
+  
+  # Depth only
+  mod = gam(species ~ s(Relative.Sampling.Depth, bs="cr", k=6), family =Tweedie(1.5), data=gamdf, select=TRUE,method="REML")
+  modName="Depth only"
+  res = summary(mod)
+  aic = AIC(mod)
+  newrow = c(count, s, totalreads, occupancy, res$dev.expl, res$r.sq, aic, round(res$s.pv[1], 5),NA, NA, modName)
+  results = rbind(results, newrow)
+  model_list[[count]] = mod
+  plot_list[[count]] = gratia::draw(mod, title=paste(s, modName))
+  count = count + 1
+  
+  # Distance.Coast Only
+  mod = gam(species ~ s(Distance.Coast, bs="cr", k=6), family =Tweedie(1.5), data=gamdf, select=TRUE,method="REML")
+  modName="Distance only"
+  res = summary(mod)
+  aic = AIC(mod)
+  newrow = c(count, s, totalreads, occupancy, res$dev.expl, res$r.sq, aic, NA, round(res$s.pv[1], 5), NA, modName)
+  results = rbind(results, newrow)
+  model_list[[count]] = mod
+  plot_list[[count]] = gratia::draw(mod, title=paste(s, modName))
+  count = count + 1
+  }
+}
+colnames(results) = c("index", "species", "Total.reads","Occupancy","dev.explained","r.squared","aic","p_sampling.Depth","p_distance.Coast", "p_interaction","Note")
+#gam.check(model_list[[1]])
+#plot(model_list[[1]], rug = TRUE, residuals = TRUE,
+#     pch = 1, cex = 1)
+
+#plot_list[[12]]+geom_point()
+
+library(cowplot)
+results_selection = results
+
+keep_interact = results_selection[results_selection$p_interaction < 0.05,]
+kept = keep_interact$species
+keep_both = results_selection[(!(results_selection$species %in% kept) & results_selection$p_sampling.Depth < 0.05 & results_selection$p_distance.Coast < 0.05 & is.na(results_selection$p_interaction)),]
+kept = c(kept, keep_both$species)
+keep_distance = results_selection[(!(results_selection$species %in% kept) & is.na(results_selection$p_sampling.Depth) & results_selection$p_distance.Coast < 0.05 & is.na(results_selection$p_interaction)),]
+kept = c(kept, keep_distance$species)
+keep_depth = results_selection[(!(results_selection$species %in% kept) & results_selection$p_sampling.Depth < 0.05 & is.na(results_selection$p_distance.Coast < 0.05) & is.na(results_selection$p_interaction)),]
+
+keep = rbind(keep_interact, keep_both, keep_distance, keep_depth)
+
+keep = keep[!(is.na(keep$species)),]
+
+
+gridExtra::grid.arrange(grobs = plot_list[as.numeric(keep$index)])
+
+for (i in as.numeric(keep$index)) {
+  print(plot_list[i])
+}
+
+#plot_grid(plot_list[as.numeric(results[results$p_distance.Coast < 0.05,]$index)])
+#plot_list[as.numeric(results[results$p_distance.Coast < 0.05,]$index)][[2]]
+#id = unique(c(as.numeric(results[results$p_sampling.Depth < 0.05,]$index)))
+#reldepth = depth_list[id]
+#ggarrange(plotlist=c(reldepth), ncol=3)
+
+
+#id = unique(c(as.numeric(results[results$p_distance.Coast < 0.05,]$index)))
+#coastplot = coast_list[id]
+#ggarrange(plotlist=c(coastplot), ncol=3, nrow=4)
+#distance = plot_list[as.numeric(results[results$p_distance.Coast < 0.05,]$index)]
+#distance
+```
+
+# Network Analysis - Reserve for a more ecological paper
+
+The bray and jaccard have unusual shapes. i think euclidean clr is the way to go, per usual.
+
+I have this idea to look at the connectivity of the samples, but between the different sampling categories and the geographic locations
+
+```{r}
+library(tidyverse)
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(reshape2 )
+library(network)
+library(GGally)
+library(network)
+library(cowplot)
+library(ggsignif)
+thresh = 0.3
+
+
+
+# first, do this for the samples at each depth level
+surface = clr[rownames(clr) %in% samples_depth_2L[samples_depth_2L$depth_cat == 0,]$Sequencing.ID,]
+
+subset_samples = samples_depth_2L[samples_depth_2L$Sequencing.ID %in% rownames(surface),]
+
+surfacecor = cor(t(surface),t(surface))
+sample_cor_long = melt(surfacecor)
+sample_cor_long = sample_cor_long[sample_cor_long$Var1 != sample_cor_long$Var2,]
+sample_cor_long = sample_cor_long[abs(sample_cor_long$value) > thresh,]
+
+# Create the graph from the edge list
+surfacegraph <- graph_from_data_frame(d = sample_cor_long[,c(1,2)], vertices = subset_samples[,c(4,10,14,15,19,22)], directed = FALSE)
+E(surfacegraph)$correlation = sample_cor_long[,c(3)]
+E(surfacegraph)$color <- ifelse(E(surfacegraph)$correlation > 0, "blue", "red")
+V(surfacegraph)$degree <- degree(surfacegraph)  # Number of connections
+V(surfacegraph)$betweenness <- betweenness(surfacegraph)  # How often a node acts as a bridge
+V(surfacegraph)$eigenvector <- eigen_centrality(surfacegraph)$vector  # Influential connections
+V(surfacegraph)$closeness <- closeness(surfacegraph)  # Average shortest path to all other nodes
+
+p3 = ggraph(surfacegraph, layout = "fr") + 
+  geom_edge_link(arrow = NULL, 
+                 end_cap = circle(3, 'mm')) +
+  geom_node_point(aes(shape=Station.Cat, color=as.numeric(Distance.Coast), size=3)) +
+  #geom_node_text(aes(label = name), repel = TRUE) +
+  theme_graph() + ggtitle("Surface") + theme(legend.position = "none")
+
+
+
+mid = clr[rownames(clr) %in% samples_depth_2L[samples_depth_2L$depth_cat == 1,]$Sequencing.ID,]
+subset_samples = samples_depth_2L[samples_depth_2L$Sequencing.ID %in% rownames(mid),]
+midcor = cor(t(mid),t(mid))
+sample_cor_long = melt(midcor)
+sample_cor_long = sample_cor_long[sample_cor_long$Var1 != sample_cor_long$Var2,]
+sample_cor_long = sample_cor_long[abs(sample_cor_long$value) > thresh,]
+
+# Create the graph from the edge list
+midgraph <- graph_from_data_frame(d = sample_cor_long[,c(1,2)], vertices = subset_samples[,c(4,10,14,15,19,22)], directed = FALSE)
+E(midgraph)$correlation = sample_cor_long[,c(3)]
+E(midgraph)$color <- ifelse(E(midgraph)$correlation > 0, "blue", "red")
+V(midgraph)$degree <- degree(midgraph)  # Number of connections
+V(midgraph)$betweenness <- betweenness(midgraph)  # How often a node acts as a bridge
+V(midgraph)$eigenvector <- eigen_centrality(midgraph)$vector  # Influential connections
+V(midgraph)$closeness <- closeness(midgraph)  # Average shortest path to all other nodes
+p2 = ggraph(midgraph, layout = "fr") + 
+  geom_edge_link(arrow = NULL, 
+                 end_cap = circle(3, 'mm')) +
+  geom_node_point(aes(shape=Station.Cat, color=as.numeric(Distance.Coast), size=3)) +
+  #geom_node_text(aes(label = name), repel = TRUE) +
+  theme_graph() + ggtitle("Mid-Water") + theme(legend.position = "none")
+
+
+
+bottom = clr[rownames(clr) %in% samples_depth_2L[samples_depth_2L$depth_cat == 2,]$Sequencing.ID,]
+bottomcor = cor(t(bottom),t(bottom))
+subset_samples = samples_depth_2L[samples_depth_2L$Sequencing.ID %in% rownames(bottom),]
+sample_cor_long = melt(bottomcor)
+sample_cor_long = sample_cor_long[sample_cor_long$Var1 != sample_cor_long$Var2,]
+sample_cor_long = sample_cor_long[abs(sample_cor_long$value) > thresh,]
+
+# Create the graph from the edge list
+bottomgraph <- graph_from_data_frame(d = sample_cor_long[,c(1,2)], vertices = subset_samples[,c(4,10,14,15,19,22)], directed = FALSE)
+E(bottomgraph)$correlation = sample_cor_long[,c(3)]
+E(bottomgraph)$color <- ifelse(E(bottomgraph)$correlation > 0, "blue", "red")
+V(bottomgraph)$degree <- degree(bottomgraph)  # Number of connections
+V(bottomgraph)$betweenness <- betweenness(bottomgraph)  # How often a node acts as a bridge
+V(bottomgraph)$eigenvector <- eigen_centrality(bottomgraph)$vector  # Influential connections
+V(bottomgraph)$closeness <- closeness(bottomgraph)  # Average shortest path to all other nodes
+p1 = ggraph(bottomgraph, layout = "fr") + 
+  geom_edge_link(arrow = NULL, 
+                 end_cap = circle(3, 'mm')) +
+  geom_node_point(aes(shape=Station.Cat, color=as.numeric(Distance.Coast), size=3)) +
+  theme_graph() + ggtitle("Bottom") + labs(color="Stations") + theme(legend.position = "none")
+
+legend =get_legend(p1 + theme(legend.position = "right"))
+
+networks = plot_grid(p1,p2,p3,legend,ncol=4,rel_widths=c(0.3,0.3,0.3,0.1))
+networks
+####################################
+# conduct overall stats on networks.
+####################################
+
+###
+### Degree
+###
+
+surface_degree_plot = as.data.frame(V(surfacegraph)$degree)
+surface_degree_plot$depth = "Surface"
+surface_degree_plot$sample = names(V(surfacegraph))
+colnames(surface_degree_plot) = c("degree", "depth","sample")
+
+mid_degree_plot = as.data.frame(V(midgraph)$degree)
+mid_degree_plot$depth = "Mid-Water"
+mid_degree_plot$sample = names(V(midgraph))
+colnames(mid_degree_plot) = c("degree", "depth","sample")
+
+bottom_degree_plot = as.data.frame(V(bottomgraph)$degree)
+bottom_degree_plot$depth = "Bottom"
+bottom_degree_plot$sample = names(V(bottomgraph))
+colnames(bottom_degree_plot) = c("degree", "depth","sample")
+
+degree_df = rbind(surface_degree_plot, mid_degree_plot, bottom_degree_plot)
+
+x = kruskal.test(as.numeric(degree_df$degree) ~ degree_df$depth)
+x
+degree_df$degree = as.numeric(degree_df$degree)
+pw = as_tibble(dunn_test(degree_df, degree ~ depth))
+
+degree_df$Depth = samples_depth_2L[match(samples_depth_2L$Sequencing.ID, degree_df$sample),]$Relative.Sampling.Depth
+degree_df$Distance = samples_depth_2L[match(samples_depth_2L$Sequencing.ID, degree_df$sample),]$Distance.Coast
+
+
+
+ggplot(degree_df, aes(x=as.numeric(Distance), y=degree, color=depth)) + geom_point() + geom_smooth(method="lm")
+ggplot(degree_df, aes(x=Depth, y=degree, color=as.numeric(Distance))) + geom_point() + geom_smooth(method="lm")
+
+mod = lm(degree_df$degree ~ as.numeric(degree_df$Distance) +  degree_df$depth)
+summary(mod)
+
+library(plotly)
+
+plotlyplot = plot_ly(x=degree_df$Distance, y=degree_df$degree, z=degree_df$Depth, type="scatter3d", mode="markers", color=degree_df$depth)
+
+p1 = ggplot(degree_df, aes(x=depth, y=degree)) + 
+  geom_violin() + theme_classic() + 
+  xlab(NULL) + ylab("Degree")+ 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) + 
+  ylim(0,60) + 
+  geom_label(label=paste("Kruskall p =",round(x$p.value,3)),y=55,x=2) #+ 
+  #geom_signif(comparisons = list(c("Bottom","Mid-Water"),c("Bottom","Surface"),
+  #                               c("Surface","Mid-Water")),
+  #            map_signif_level = TRUE,annotations=pw$p.adj.signif,
+  #            y_position=c(45,50,55))
+
+
+
+###
+### betweenness
+###
+
+surface_betweenness_plot = as.data.frame(V(surfacegraph)$betweenness)
+surface_betweenness_plot$depth = "Surface"
+surface_betweenness_plot$Station = V(surfacegraph)$Station.Cat
+colnames(surface_betweenness_plot) = c("betweenness", "depth","Station")
+
+mid_betweenness_plot = as.data.frame(V(midgraph)$betweenness)
+mid_betweenness_plot$depth = "Mid-Water"
+mid_betweenness_plot$Station = V(midgraph)$Station.Cat
+colnames(mid_betweenness_plot) = c("betweenness", "depth","Station")
+
+bottom_betweenness_plot = as.data.frame(V(bottomgraph)$betweenness)
+bottom_betweenness_plot$depth = "Bottom"
+bottom_betweenness_plot$Station = V(bottomgraph)$Station.Cat
+colnames(bottom_betweenness_plot) = c("betweenness", "depth","Station")
+
+betweenness_df = rbind(surface_betweenness_plot, mid_betweenness_plot, bottom_betweenness_plot)
+
+x = kruskal.test(as.numeric(betweenness_df$betweenness) ~ betweenness_df$depth)
+x
+pw = dunn_test(betweenness_df, betweenness ~ depth)
+
+
+p2 = ggplot(betweenness_df, aes(x=depth, y=betweenness)) + 
+  geom_violin()+ theme_classic() + 
+  xlab(NULL) + ylab("Betweenness")+ 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) +
+  ylim(0,60) + 
+  geom_label(label=paste("Kruskall p =",round(x$p.value,3)),y=55,x=2) #+ 
+  #geom_signif(comparisons = list(c("Bottom","Mid-Water"),c("Bottom","Surface"),
+  #                               c("Surface","Mid-Water")),
+  #            map_signif_level = TRUE,annotations=pw$p.adj.signif,
+  #            y_position=c(45,50,55))
+
+
+#local_stats = plot_grid(p1,p2, ncols=2)
+
+#############################
+# Calculate some global stats
+#############################
+
+# Clustering coefficient
+# Measures the likelihood that two neighbors of a node are also neighbors.
+# Higher is more connected
+StatDF = c("Clustering Coefficient", "Surface", 
+           transitivity(surfacegraph, type='global'))
+StatDF = rbind(StatDF, c("Clustering Coefficient", "Mid-water", 
+           transitivity(midgraph, type='global')))
+StatDF = rbind(StatDF, c("Clustering Coefficient", "Bottom", 
+           transitivity(bottomgraph, type='global')))
+StatDF = as.data.frame(StatDF)
+colnames(StatDF) = c("Feature", "Depth", "Value")
+p3 = ggplot(StatDF, aes(x=Depth, y=as.numeric(Value))) + geom_bar(position="dodge", stat="identity") + theme_classic()+ theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) + ylab("Clustering Coefficient") + xlab(NULL)
+  
+# Density
+# The number of actual connections divided by the total possible connections
+StatDF = c("Density", "Surface", 
+           edge_density(surfacegraph))
+StatDF = rbind(StatDF, c("Density", "Mid-water", 
+           edge_density(midgraph)))
+StatDF = rbind(StatDF, c("Density", "Bottom", 
+           edge_density(bottomgraph)))
+StatDF = as.data.frame(StatDF)
+colnames(StatDF) = c("Feature", "Depth", "Value")
+p4 = ggplot(StatDF, aes(x=Depth, y=as.numeric(Value))) + geom_bar(position="dodge", stat="identity") + theme_classic()+ theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) + ylab("Density") + xlab(NULL)
+
+# Average Path length
+# A measure of how well a network is divided into distinct communities or modules
+StatDF = c("Average Path Length", "Surface", 
+           mean_distance(surfacegraph))
+StatDF = rbind(StatDF, c("Average Path Length", "Mid-water", 
+           mean_distance(midgraph)))
+StatDF = rbind(StatDF, c("Average Path Length", "Bottom", 
+           mean_distance(bottomgraph)))
+StatDF = as.data.frame(StatDF)
+colnames(StatDF) = c("Feature", "Depth", "Value")
+p5 = ggplot(StatDF, aes(x=Depth, y=as.numeric(Value))) + geom_bar(position="dodge", stat="identity") + theme_classic()+ theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) + ylab("Average Path Length") + xlab(NULL)
+
+Features = plot_grid(p1,p2,p3,p4,p5, ncol = 5)
+
+
+
+plot_grid(networks, Features, ncol=1,rel_heights = c(0.6,0.4))
+
+
+
+```
+
+### Examine impact of depth across two sampling groups
+
+```{r}
+library(tidyverse)
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(reshape2 )
+library(network)
+library(GGally)
+library(network)
+library(cowplot)
+library(ggsignif)
+thresh = 0.5
+
+# MAB first
+
+# first, do this for the samples at each depth level
+surface = clr[rownames(clr) %in% samples_depth_2L[samples_depth_2L$Station.Cat == "MAB",]$Sequencing.ID,]
+
+subset_samples = samples_depth_2L[samples_depth_2L$Sequencing.ID %in% rownames(surface),]
+
+surfacecor = cor(t(surface),t(surface))
+sample_cor_long = melt(surfacecor)
+sample_cor_long = sample_cor_long[sample_cor_long$Var1 != sample_cor_long$Var2,]
+sample_cor_long = sample_cor_long[abs(sample_cor_long$value) > thresh,]
+
+# Create the graph from the edge list
+surfacegraph <- graph_from_data_frame(d = sample_cor_long[,c(1,2)], vertices = subset_samples[,c(4,10,12,13,17,22)], directed = FALSE)
+E(surfacegraph)$correlation = sample_cor_long[,c(3)]
+E(surfacegraph)$color <- ifelse(E(surfacegraph)$correlation > 0, "blue", "red")
+V(surfacegraph)$degree <- degree(surfacegraph)  # Number of connections
+V(surfacegraph)$betweenness <- betweenness(surfacegraph)  # How often a node acts as a bridge
+V(surfacegraph)$eigenvector <- eigen_centrality(surfacegraph)$vector  # Influential connections
+V(surfacegraph)$closeness <- closeness(surfacegraph)  # Average shortest path to all other nodes
+
+p1 = ggraph(surfacegraph, layout = "fr") + 
+  geom_edge_link(arrow = NULL, 
+                 end_cap = circle(3, 'mm')) +
+  geom_node_point(aes(color=depth_cat)) +
+  #geom_node_text(aes(label = name), repel = TRUE) +
+  theme_graph() + ggtitle("MAB") 
+
+bet = as.data.frame(cbind(names(V(surfacegraph)), V(surfacegraph)$betweenness, V(surfacegraph)$depth_cat))
+colnames(bet) = c("sample", "Betweenness","Depth")
+kruskal.test(data=bet, Betweenness ~ Depth)
+
+
+# All others next
+# first, do this for the samples at each depth level
+
+surface = clr[rownames(clr) %in% samples_depth_2L[samples_depth_2L$Station.Cat != "MAB",]$Sequencing.ID,]
+
+subset_samples = samples_depth_2L[samples_depth_2L$Sequencing.ID %in% rownames(surface),]
+
+surfacecor = cor(t(surface),t(surface))
+sample_cor_long = melt(surfacecor)
+sample_cor_long = sample_cor_long[sample_cor_long$Var1 != sample_cor_long$Var2,]
+sample_cor_long = sample_cor_long[abs(sample_cor_long$value) > thresh,]
+
+# Create the graph from the edge list
+surfacegraph <- graph_from_data_frame(d = sample_cor_long[,c(1,2)], vertices = subset_samples[,c(4,10,12,13,17,22)], directed = FALSE)
+E(surfacegraph)$correlation = sample_cor_long[,c(3)]
+E(surfacegraph)$color <- ifelse(E(surfacegraph)$correlation > 0, "blue", "red")
+V(surfacegraph)$degree <- degree(surfacegraph)  # Number of connections
+V(surfacegraph)$betweenness <- betweenness(surfacegraph)  # How often a node acts as a bridge
+V(surfacegraph)$eigenvector <- eigen_centrality(surfacegraph)$vector  # Influential connections
+V(surfacegraph)$closeness <- closeness(surfacegraph)  # Average shortest path to all other nodes
+
+p2 = ggraph(surfacegraph, layout = "fr") + 
+  geom_edge_link(arrow = NULL, 
+                 end_cap = circle(3, 'mm')) +
+  geom_node_point(aes(color=depth_cat)) +
+  #geom_node_text(aes(label = name), repel = TRUE) +
+  theme_graph() + ggtitle("Others") 
+
+bet = as.data.frame(cbind(names(V(surfacegraph)), V(surfacegraph)$betweenness, V(surfacegraph)$depth_cat, V(surfacegraph)$Relative.Sampling.Depth))
+colnames(bet) = c("sample", "Betweenness","Depth","Relative.Sampling.Depth")
+bet$Relative.Sampling.Depth = as.numeric(bet$Relative.Sampling.Depth)
+kruskal.test(data=bet, Betweenness ~ Depth)
+mod = lm(data=bet, Betweenness ~ Relative.Sampling.Depth)
+summary(mod)
+
+
+# These factors don't seem to have a statistical effect.
+```
+
+```{r}
+# Do this for the samples first, but it could be good to look at a species level too.
+library(tidyverse)
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(reshape2 )
+library(network)
+library(GGally)
+
+library(network)
+
+
+samplecor = cor(t(clr),t(clr))
+sample_cor_long = melt(samplecor)
+sample_cor_long = sample_cor_long[sample_cor_long$Var1 != sample_cor_long$Var2,]
+thresh = 0.5
+sample_cor_long = sample_cor_long[abs(sample_cor_long$value) > thresh,]
+
+# Create the graph from the edge list
+graph <- graph_from_data_frame(d = sample_cor_long[,c(1,2)], vertices = samples[,c(4,10,12)], directed = FALSE)
+E(graph)$correlation = sample_cor_long[,c(3)]
+
+E(graph)$color <- ifelse(E(graph)$correlation > 0, "blue", "red")
+
+
+ggraph(graph, layout = "fr") + 
+  geom_edge_link(aes(color = correlation), arrow = arrow(length = unit(2, 'mm')), 
+                 end_cap = circle(3, 'mm')) +
+  geom_node_point(aes(color = Sampling.Cat), size = 5) +
+  scale_edge_color_gradient2(low = "red", mid = "gray", high = "blue", 
+                            midpoint = 0,
+                            name = "Correlation") +
+  geom_node_text(aes(label = name), repel = TRUE) +
+  theme_graph()
+
+ggraph(graph, layout = "fr") + 
+  geom_edge_link(aes(color = correlation), arrow = arrow(length = unit(2, 'mm')), 
+                 end_cap = circle(3, 'mm')) +
+  geom_node_point(aes(color = Station.Cat), size = 5) +
+  scale_edge_color_gradient2(low = "red", mid = "gray", high = "blue", 
+                            midpoint = 0,
+                            name = "Correlation") +
+  geom_node_text(aes(label = name), repel = TRUE) +
+  theme_graph()
+
+
+
+samplecor = cor(t(clr),t(clr))
+sample_cor_long = melt(samplecor)
+sample_cor_long = sample_cor_long[sample_cor_long$Var1 != sample_cor_long$Var2,]
+thresh = 0.5
+sample_cor_long = sample_cor_long[abs(sample_cor_long$value) > thresh,]
+
+# Create the graph from the edge list
+graph <- graph_from_data_frame(d = sample_cor_long[,c(1,2)], vertices = samples[,c(4,10,12)], directed = FALSE)
+E(graph)$correlation = sample_cor_long[,c(3)]
+
+E(graph)$color <- ifelse(E(graph)$correlation > 0, "blue", "red")
+
+V(graph)$degree <- degree(graph)  # Number of connections
+V(graph)$betweenness <- betweenness(graph)  # How often a node acts as a bridge
+V(graph)$eigenvector <- eigen_centrality(graph)$vector  # Influential connections
+V(graph)$closeness <- closeness(graph)  # Average shortest path to all other nodes
+
+df = as.data.frame(cbind(V(graph),V(graph)$degree,V(graph)$betweenness,V(graph)$eigenvector, V(graph)$closeness))
+colnames(df) =c("id", "degree","betweenness","eigenvector","closeness")
+df$site = samples[rownames(df) == samples$Sequencing.ID,]$Station.Cat
+df$sample = samples[rownames(df) == samples$Sequencing.ID,]$Sampling.Cat
+df$name = rownames(df)
+
+ggplot(df, aes(x=site, y=degree, color)) + geom_violin() + geom_point()
+ggplot(df, aes(x=site, y=betweenness)) + geom_violin() + geom_point()
+ggplot(df, aes(x=site, y=eigenvector)) + geom_violin() + geom_point()
+ggplot(df, aes(x=site, y=closeness)) + geom_violin() + geom_point()
+```
+
+replicate across species
+
+```{r}
+clr_sub = 
+
+samplecor = cor(clr,clr)
+sample_cor_long = melt(samplecor)
+sample_cor_long = sample_cor_long[sample_cor_long$Var1 != sample_cor_long$Var2,]
+thresh = 0.5
+sample_cor_long = sample_cor_long[abs(sample_cor_long$value) > thresh,]
+
+# Create the graph from the edge list
+graph <- graph_from_data_frame(d = sample_cor_long[,c(1,2)], vertices = colnames(clr), directed = FALSE)
+E(graph)$correlation = sample_cor_long[,c(3)]
+
+E(graph)$color <- ifelse(E(graph)$correlation > 0, "blue", "red")
+
+V(graph)$degree <- degree(graph)  # Number of connections
+V(graph)$betweenness <- betweenness(graph)  # How often a node acts as a bridge
+V(graph)$eigenvector <- eigen_centrality(graph)$vector  # Influential connections
+V(graph)$closeness <- closeness(graph)  # Average shortest path to all other nodes
+abund = colMeans(ASVtab2)
+V(graph)$Count <- abund[names(abund) == names(V(graph))]
+
+ggraph(graph, layout = "fr") + 
+  geom_edge_link(aes(color = correlation), arrow = arrow(length = unit(2, 'mm')), 
+                 end_cap = circle(3, 'mm')) +
+  scale_edge_color_gradient2(low = "red", mid = "gray", high = "blue", 
+                            midpoint = 0,
+                            name = "Correlation") +
+  geom_node_point(aes(size=Count, color= eigenvector)) +
+  geom_node_text(aes(label = name), repel = TRUE) +
+  theme_graph()
+
+```
+
+A GAM analysis might be fun or informative.
+
+```{r}
+library(mgcv)
+# Try for one species first. export the rarified data
+spec_out = as.data.frame(ASVtab3)
+spec_out$sample.id = rownames(spec_out)
+
+write.table(spec_out, "species_counts_rarified.tsv", quote=F, sep="\t", row.names = F)
+
+clr <- decostand(ASVtab_2L, "clr", pseudocount=0.000001)
+samples_depth_2L
+s="Anchoa mitchilli"
+spec = as.data.frame(clr[,colnames(clr) == s])
+colnames(spec) = c("species")
+rownames(spec) = rownames(ASVtab_2L)
+
+gamdf=cbind(spec, samples_depth_2L)
+gamdf$Distance.Coast = as.numeric(gamdf$Distance.Coast)
+gamdf$Latitude = as.numeric(gamdf$Latitude)
+gamdf$Longitude = as.numeric(gamdf$Longitude)
+
+# use the rarified data
+gam_mat = ASVtab3
+gam_mat = gam_mat[rownames(gam_mat) %in% rownames(ASVtab2),]
+gam_mat = gam_mat[,colnames(gam_mat) %in% colnames(ASVtab2)]
+gam_mat = gam_mat[rownames(gam_mat) %in% samples_depth_2L$Sequencing.ID,]
+
+plot_list=c()
+model_list = c()
+results = data.frame()
+count = 0
+for (s in colnames(gam_mat)) {
+  spec = as.data.frame(gam_mat[,colnames(gam_mat) == s])
+  totalreads = sum(gam_mat[,colnames(gam_mat) == s])
+  presencetab = gam_mat
+  presencetab[presencetab > 0] = 1
+  occupancy = sum(presencetab[,colnames(presencetab) == s])/length(rownames(presencetab))
+  if (occupancy > 0.05) {
+  colnames(spec) = c("species")
+  #rownames(spec) = rownames(gam_mat)
+  gamdf=cbind(spec, samples_depth_2L)
+  gamdf$Distance.Coast = as.numeric(gamdf$Distance.Coast)
+  gamdf$Latitude = as.numeric(gamdf$Latitude)
+  gamdf$Longitude = as.numeric(gamdf$Longitude)
+
+  mod = gam(species ~ s(Relative.Sampling.Depth, bs="cr", k=6) + s(Distance.Coast, bs = "cr", k=6) , family = tw(), data=gamdf, select=TRUE,method="REML")
+  par(mfrow=c(2,2))
+  gam.check(mod)
+  par(mfrow=c(1,1))
+  res = summary(mod)
+  count = count + 1
+  newrow = c(count, s, totalreads, occupancy, res$dev.expl, res$r.sq, round(res$s.pv[1], 5), round(res$s.pv[2], 5))
+  results = rbind(results, newrow)
+  model_list[[count]] = mod
+  plot_list[[count]] = gratia::draw(mod, title=s)
+  }
+}
+colnames(results) = c("index", "species", "Total.reads","Occupancy","dev.explained","r.squared","p_sampling.Depth","p_distance.Coast")
+gam.check(model_list[[1]])
+plot(model_list[[1]], rug = TRUE, residuals = TRUE,
+     pch = 1, cex = 1)
+
+plot_list[[12]]+geom_point()
+
+library(cowplot)
+#plot_grid(plot_list[as.numeric(results[results$p_distance.Coast < 0.05,]$index)])
+#plot_list[as.numeric(results[results$p_distance.Coast < 0.05,]$index)][[2]]
+reldepth = plot_list[as.numeric(results[results$p_sampling.Depth < 0.05,]$index)]
+reldepth
+
+#distance = plot_list[as.numeric(results[results$p_distance.Coast < 0.05,]$index)]
+#distance
+```
+
+\
+\# Check on mammals
+
+```{r}
+
+```
