@@ -12,6 +12,11 @@ meta <- read.delim("metadata2.tsv")
 
 # Keep only the ASVs tagged as keep, remove all other from the analysis
 keep = assignment[assignment$Action == "Keep",]
+
+# remove OTUs identified as contaminants
+
+contam = c("f2b184740116e61512e49c510a6fb8ee","fe9a2c408af941af635dd5765abc01e0")
+keep = keep[!(keep$ASV %in% contam),]
 ASVtab = ASVtab[,colnames(ASVtab) %in% keep$ASV]
 ASVtab = ASVtab[rownames(ASVtab) %in% meta$Sequencing.ID,]
 meta = meta[meta$Sequencing.ID %in% rownames(ASVtab),]
@@ -241,7 +246,7 @@ node_df$name = gsub("1","",node_df$name)
 node_df$name = gsub("2","",node_df$name)
   
 tax_curation$Final.collapsed.assignment = ''
-tax_curation$lca = node_df[match(tax_curation$Final.assignment , node_df$name),]$final_lca
+tax_curation$lca = node_df[match(tax_curation$Final.assignment , node_df$name),]$cluster_label      
 
 rownames(tax_curation) = tax_curation$ASV
 subset = tax_curation[is.na(tax_curation$lca),]$ASV
@@ -254,6 +259,7 @@ write.table(taxtable, file = "taxTable_DB.tsv", sep="\t", quote=FALSE)
 ```
 
 ```{r}
+library(decontam)
 OTU = ASVtab
 TAX = taxtable
 samples = meta
@@ -269,17 +275,18 @@ maxcontam = apply(OTU[rownames(OTU) %in% neg,], 2, max, na.rm=TRUE)
 sort(maxcontam[maxcontam > 0])
 sum(maxcontam)
 
-
-# Correct prevalent contamination from common taxa. 
-# Subtract the max contamination from the data, revert any negative taxa resulting back to zero.
-OTU = sweep(OTU, 2, STATS= maxcontam, FUN = "-")
-# set negatives back to 0
-OTU[OTU < 0] = 0
-OTU = round(OTU)
-
-
-maxcontam = colMeans(OTU[rownames(OTU) %in% neg,])
-sum(maxcontam) 
+#########
+# Got rid of this block because we are using decontam instead
+# This was the method in the first draft
+#########
+## Correct prevalent contamination from common taxa. 
+## Subtract the max contamination from the data, revert any negative taxa resulting back to zero.
+#OTU = sweep(OTU, 2, STATS= maxcontam, FUN = "-")
+## set negatives back to 0
+#OTU[OTU < 0] = 0
+#OTU = round(OTU)
+#maxcontam = colMeans(OTU[rownames(OTU) %in% neg,])
+#sum(maxcontam) 
 
 # get rid of negative controls 
 dim(samples)
@@ -311,13 +318,28 @@ for (f in unique(final)) {
 
 
 speciesTab = df
-colnames(speciesTab) = sub("0", "", colnames(speciesTab))
+#colnames(speciesTab) = sub("0", "", colnames(speciesTab))
 
 
 dim(samples)
 ```
 
-## 
+```{r}
+length(colnames(speciesTab))
+#table(colnames(speciesTab))
+length(unique(colnames(speciesTab)))
+
+taxtable_trimmed = taxtable[taxtable$Final.collapsed.assignment %in% colnames(speciesTab),]
+dim(taxtable_trimmed)
+taxtable_trimmed = taxtable_trimmed[!(grepl("Cluster", taxtable_trimmed$Final.collapsed.assignment)),]
+dim(taxtable_trimmed)
+taxtable_trimmed = taxtable_trimmed[,c(1,2,3,4,5,6,7)]
+
+df_unique_all <- taxtable_trimmed %>%
+  distinct(.keep_all = TRUE)
+
+table(df_unique_all$class)
+```
 
 Finish prepping data for analysis
 
@@ -391,7 +413,7 @@ qqline(residuals, col = "red", lwd = 2)
 
 
 # Evaluate for shannon diversity
-p2=ggplot(comparablesDF, aes(x=as.numeric(Distance.Coast), y=shannon, color=as.factor(Filtration.Volume))) + geom_point() + geom_smooth(method="lm") + theme_classic() + xlab("Distance from Coast (m)") + ylab("Species Richness") + guides(color=guide_legend(title="Filtration Volume (L)"))
+p2=ggplot(comparablesDF, aes(x=as.numeric(Distance.Coast), y=shannon, color=as.factor(Filtration.Volume))) + geom_point() + geom_smooth(method="lm") + theme_classic() + xlab("Distance from Coast (m)") + ylab("Shannon Diversity") + guides(color=guide_legend(title="Filtration Volume (L)"))
 mod = aov(comparablesDF$shannon ~ as.numeric(comparablesDF$Distance.Coast) * as.factor(comparablesDF$Filtration.Volume)+Error(comparablesDF$id))
 summary(mod)
 residuals <- residuals(mod$Within)
@@ -452,7 +474,7 @@ library(ggplot2)
 
 data_list = list("One" = L1tax, "Two" = L2tax, "Three" = L3tax)
 
-p1 = ggVennDiagram(data_list) + scale_fill_viridis_c() + theme(legend.position="bottom")
+p1 = ggVennDiagram(data_list, label_size=3) + scale_fill_viridis_c() + theme(legend.position="bottom")
 
 venn_y = Venn(data_list)
 venn_plot_data = process_data(venn_y)
@@ -517,9 +539,9 @@ library(ggplot2)
 
 data_list = list("Surface" = d1tax, "Middle" = d2tax, "Bottom" = d3tax)
 
-p2 = ggVennDiagram(data_list) + scale_fill_viridis_c() + theme(legend.position="bottom")
+p2 = ggVennDiagram(data_list, label_size=3) + scale_fill_viridis_c() + theme(legend.position="bottom")
 p2
-png(file="venn.png", units='in', width=6, height=3, res = 500)
+png(file="venn.png", units='in', width=8, height=5, res = 500)
 plot_grid(p1,p2, ncol=2)
 dev.off()
 plot_grid(p1,p2, ncol=2)
@@ -563,17 +585,17 @@ ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
 
 sp1 <- specaccum(ASVtab_L1)
 sp2 = specaccum(ASVtab_L1, method = "random", permutations = 100)
-plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,18), xlab="# Samples", ylab="Species", main="Surface")
+plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,18), xlab="# Samples", ylab="Species", main="Surface", ci=2)
 boxplot(sp2, col=transparent_blue, add=TRUE, pch="+")
 
 sp1 <- specaccum(ASVtab_L2)
 sp2 = specaccum(ASVtab_L2, method = "random", permutations = 100)
-plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, add=TRUE)
+plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, add=TRUE, ci=2)
 boxplot(sp2, col=transparent_red, add=TRUE, pch="+")
 
 sp1 <- specaccum(ASVtab_L3)
 sp2 = specaccum(ASVtab_L3, method = "random", permutations = 100)
-plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, add=TRUE)
+plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, add=TRUE, ci=2)
 boxplot(sp2, col=transparent_grey, add=TRUE, pch="+")
 
 legend(x=1,y=50, legend = c("One Liter", "Two Liter", "Three Liter"), col = c(transparent_blue, transparent_red, transparent_grey), lty = 1, cex = 0.8)
@@ -597,17 +619,17 @@ ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
 
 sp1 <- specaccum(ASVtab_L1)
 sp2 = specaccum(ASVtab_L1, method = "random", permutations = 100)
-plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,18), xlab="# Samples", ylab="Species", main="Middle")
+plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,18), xlab="# Samples", ylab="Species", main="Middle", ci=2)
 boxplot(sp2, col=transparent_blue, add=TRUE, pch="+")
 
 sp1 <- specaccum(ASVtab_L2)
 sp2 = specaccum(ASVtab_L2, method = "random", permutations = 100)
-plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, add=TRUE)
+plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, add=TRUE, ci=2)
 boxplot(sp2, col=transparent_red, add=TRUE, pch="+")
 
 sp1 <- specaccum(ASVtab_L3)
 sp2 = specaccum(ASVtab_L3, method = "random", permutations = 100)
-plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, add=TRUE)
+plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, add=TRUE, ci=2)
 boxplot(sp2, col=transparent_grey, add=TRUE, pch="+")
 
 legend(x=1,y=50, legend = c("One Liter", "Two Liter", "Three Liter"), col = c(transparent_blue, transparent_red, transparent_grey), lty = 1, cex = 0.8)
@@ -630,17 +652,17 @@ ASVtab_L3 = ASVtab3[rownames(ASVtab3) %in% L3$Sequencing.ID,]
 
 sp1 <- specaccum(ASVtab_L1)
 sp2 = specaccum(ASVtab_L1, method = "random", permutations = 100)
-plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,18), xlab="# Samples", ylab="Species", main="Bottom")
+plot(sp1, ci.type="poly", col=transparent_blue, lwd=2, ci.lty=0, ci.col=transparent_blue, ylim=c(0,50), xlim=c(0,18), xlab="# Samples", ylab="Species", main="Bottom", ci=2)
 boxplot(sp2, col=transparent_blue, add=TRUE, pch="+")
 
 sp1 <- specaccum(ASVtab_L2)
 sp2 = specaccum(ASVtab_L2, method = "random", permutations = 100)
-plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, add=TRUE)
+plot(sp1, ci.type="poly", col=transparent_red, lwd=2, ci.lty=0, ci.col=transparent_red, add=TRUE, ci=2)
 boxplot(sp2, col=transparent_red, add=TRUE, pch="+")
 
 sp1 <- specaccum(ASVtab_L3)
 sp2 = specaccum(ASVtab_L3, method = "random", permutations = 100)
-plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, add=TRUE)
+plot(sp1, ci.type="poly", col=transparent_grey, lwd=2, ci.lty=0, ci.col=transparent_grey, add=TRUE, ci=2)
 boxplot(sp2, col=transparent_grey, add=TRUE, pch="+")
 
 legend(x=1,y=50, legend = c("One Liter", "Two Liter", "Three Liter"), col = c(transparent_blue, transparent_red, transparent_grey), lty = 1, cex = 0.8)
@@ -872,17 +894,39 @@ library(cowplot)
 library(dplyr)
 library(tidyr)
 
-mod = aov(samples_depth_2L$richness ~ samples_depth_2L$Distance.Coast*samples_depth_2L$Relative.Sampling.Depth)
+mod = lm(as.numeric(samples_depth_2L$richness) ~ as.numeric(samples_depth_2L$Relative.Sampling.Depth) + as.numeric(samples_depth_2L$Distance.Coast))
 summary(mod)
 plot(mod)
+# model is heteroscedastic, use gml with poisson
 
-mod = lm(samples_depth_2L$richness ~ as.numeric(samples_depth_2L$Relative.Sampling.Depth) + as.numeric(samples_depth_2L$Distance.Coast))
-summary(mod)
-plot(mod)
+mod_glm <- glm(as.numeric(richness) ~ as.numeric(Relative.Sampling.Depth) + as.numeric(Distance.Coast),
+               family = poisson,
+               data = samples_depth_2L)
+summary(mod_glm)
+#plot(mod_glm)
+# This model is slightly overdispered, try the negative binomial model
+
+samples_depth_2L$distance.km = as.numeric(samples_depth_2L$Distance.Coast) / 10000
+mod_glm <- glm.nb(as.numeric(richness) ~ as.numeric(Relative.Sampling.Depth) + as.numeric(Distance.Coast),
+               data = samples_depth_2L)
+summary(mod_glm)
+irr = exp(coef(mod_glm))      # Gives you the ratios
+irr
+# extract distance and convert to % change every 10 km
+1 - irr[3]^10000
+
+1 - (exp(confint(mod_glm))^10000)   # Gives you the 95% Confidence Intervals
+# This seems good. Use this for shannon too for consistency
+
+
 
 mod = lm(samples_depth_2L$shannon ~ as.numeric(samples_depth_2L$Relative.Sampling.Depth) + as.numeric(samples_depth_2L$Distance.Coast))
 summary(mod)
-plot(mod)
+#ncvTest(mod)
+#plot(mod)
+ci_shan   <- confint(mod)["as.numeric(samples_depth_2L$Distance.Coast)", ]
+
+
 #mod = lm(samples_depth_2L$richness ~ as.numeric(samples_depth_2L$Distance.Coast))
 x = summary(mod)
 pdepth = round(x$coefficients[11], 4)
@@ -894,7 +938,7 @@ plot_list = c()
 plot_list[[1]] = ggplot(samples_depth_2L, aes(x = as.numeric(Distance.Coast)/1000, y = Relative.Sampling.Depth, color=richness, size=shannon)) +
   geom_point() +
   labs(x = "Distance to Coastline (km)", 
-       y = "Relative Sampling Depth (RSD)") + theme_bw()+
+       y = "Relative Sampling Depth (RSD)", color="Richness") + theme_bw()+
   scale_y_continuous(trans = "reverse") + scale_color_viridis_c()
 
 #plot_list[[2]] = ggplot(samples_depth_2L, aes(x = as.numeric(Distance.Coast)/1000, y = Relative.Sampling.Depth, size=richness)) +
